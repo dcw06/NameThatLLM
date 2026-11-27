@@ -1,0 +1,239 @@
+"""Pool pretraining: a pinned selection that keeps validation clean, one resumable pass whose
+path does not depend on the number of processes, and held-out scores for the official rows."""
+
+import json
+import multiprocessing
+import os
+import socket
+import time
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from ntl import neural, pool_pretrain
+from ntl.constants import LABELS
+from ntl.smoke import synthetic_frames
+
+VOCABULARY = {"[PAD]": 0, "[EOS]": 1, "[UNK]": 2, ".": 3} | {
+    f"ClassMarker{index:02d}": 4 + index for index in range(len(LABELS))}
+CONFIG = pool_pretrain.PretrainConfig(
+    retained_layers=3, readout_layers=(1, 2, 3), quantization="none", max_length=16, rank=2, alpha=4,
+    adapter_learning_rate=1e-2, head_learning_rate=1e-2, warmup_fraction=0.1, micro_batch=4,
+    step_batches=2, eval_batch=8)
+
+
+def synthetic_pool(n_prompts: int = 12) -> pd.DataFrame:
+    frame, _ = synthetic_frames(n_prompts=n_prompts)
+    return pool_pretrain.validate_pool(pd.DataFrame({
+        "id": [f"pool-{index:04d}" for index in range(len(frame))],
+        "text": frame["text"].str.replace("Prompt theme", "Pool theme"), "model": frame["model"],
+        "prompt_canon": frame["prompt_id"], "prompt_evidence": "own_text", "source_dataset": "synthetic/source",
+        "flag_kb_proxy": [index % 3 == 0 for index in range(len(frame))], "flag_kb_proxy_after_ruling": False}))
+
+
+def save_model(directory):
+    """A four-block Qwen3 with a word-level tokenizer over the synthetic vocabulary."""
+    import torch
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+    from transformers import PreTrainedTokenizerFast, Qwen3Config, Qwen3ForCausalLM
+
+    torch.manual_seed(5)
+    Qwen3ForCausalLM(Qwen3Config(
+        vocab_size=len(VOCABULARY), hidden_size=16, intermediate_size=32, num_hidden_layers=4,
+        num_attention_heads=2, num_key_value_heads=2, head_dim=8, max_position_embeddings=64,
+        attention_dropout=0.0, pad_token_id=0, eos_token_id=1)).save_pretrained(directory)
+    core = Tokenizer(WordLevel(VOCABULARY, unk_token="[UNK]"))
+    core.pre_tokenizer = Whitespace()
+    PreTrainedTokenizerFast(tokenizer_object=core, pad_token="[PAD]", eos_token="[EOS]",
+                            unk_token="[UNK]").save_pretrained(directory)
+    return directory
+
+
+def accept_synthetic_snapshot():
+    neural.validate_snapshot = lambda *_, **__: {"repo_id": "synthetic", "revision": "synthetic"}
+
+
+@pytest.fixture
+def tiny(tmp_path, monkeypatch):
+    pytest.importorskip("torch")
+    pytest.importorskip("peft")
+    monkeypatch.setattr(neural, "validate_snapshot",
+                        lambda *_, **__: {"repo_id": "synthetic", "revision": "synthetic"})
+    official, _ = synthetic_frames(n_prompts=4)
+    pool = synthetic_pool()
+    manifest = pool_pretrain._manifest(pool, pool, "synthetic-sha", {
+        "excluded_rows": 0, "train_fingerprint": pool_pretrain.fingerprint_frame(official)})
+    return {"official": official, "pool": pool, "manifest": manifest, "model": save_model(tmp_path / "model")}
+
+
+def run(tiny, output, **options):
+    return pool_pretrain.train(tiny["official"], tiny["pool"], tiny["manifest"], tiny["model"], output, CONFIG,
+                               device="cpu", **options)
+
+
+def saved_state(directory):
+    import torch
+
+    checkpoint = pool_pretrain.latest_checkpoint(directory)
+    return torch.load(checkpoint / "model.pt", map_location="cpu", weights_only=True)["state"]
+
+
+def test_schedule_uses_every_row_and_fills_the_last_step():
+    lengths = np.random.default_rng(0).integers(5, 60, size=50)
+    config = pool_pretrain.PretrainConfig(micro_batch=4, step_batches=2)
+    steps = pool_pretrain.schedule(lengths, config)
+    assert steps.shape == (7, 2, 4)
+    counts = np.bincount(steps.ravel(), minlength=50)
+    assert counts.min() == 1 and counts.sum() == 56 and (counts == 2).sum() == 6
+    assert np.array_equal(steps, pool_pretrain.schedule(lengths, config))
+    # Within a step the two micro-batches are neighbours in length: less waiting between processes.
+    spread = np.abs(lengths[steps[:, 0]].mean(axis=1) - lengths[steps[:, 1]].mean(axis=1)).mean()
+    shuffled = np.random.default_rng(1).permutation(50)[:48].reshape(6, 2, 4)
+    assert spread < np.abs(lengths[shuffled[:, 0]].mean(axis=1) - lengths[shuffled[:, 1]].mean(axis=1)).mean()
+    with pytest.raises(ValueError):
+        pool_pretrain.schedule(lengths[:5], config)
+
+
+def test_class_weights_have_mean_one_and_equal_class_totals():
+    targets = np.array([0] * 30 + [1] * 6 + list(range(2, len(LABELS))))
+    weights = pool_pretrain.class_weights(targets)
+    assert weights.mean() == pytest.approx(1.0)
+    totals = np.bincount(targets, weights=weights)
+    assert np.allclose(totals, totals[0])
+    with pytest.raises(ValueError):
+        pool_pretrain.class_weights(np.zeros(4, dtype=int))
+
+
+def test_learning_rate_warms_up_then_decays_to_zero():
+    factors = [pool_pretrain.learning_rate_factor(step, 100, 0.05) for step in range(100)]
+    assert factors[0] == pytest.approx(0.2) and factors[4] == 1.0 and max(factors) == 1.0
+    assert all(first >= second for first, second in zip(factors[4:], factors[5:])) and factors[-1] < 1e-3
+
+
+def test_topic_linked_prompts_stay_out_and_the_selection_is_pinned():
+    official = pd.DataFrame({
+        "id": [f"t{i}" for i in range(6)], "prompt_id": ["p1", "p1", "p2", "p2", "p3", "p3"],
+        "model": [LABELS[0], LABELS[1]] * 3,
+        "text": ["explain the monty hall door goat car switch probability host", "explain monty hall switching doors goat car odds",
+                 "explain photosynthesis chlorophyll sunlight plants glucose leaves", "explain how plants turn sunlight into glucose",
+                 "explain volcano magma eruption lava ash crater", "explain lava flows from erupting volcano magma ash"]})
+    special = [("x1", "own_text", "monty hall goat car switch doors host probability"),
+               ("x1", "own_text", "a quiet harbour at dawn with fishing boats"),
+               ("none", "none", "plants turn sunlight into glucose with chlorophyll in leaves"),
+               ("none", "none", "glaciers carve valleys over many millennia")]
+    filler = [(f"f{index}", "own_text", f"filler{index}a filler{index}b filler{index}c") for index in range(len(LABELS))]
+    rows = special + filler
+    pool = pool_pretrain.validate_pool(pd.DataFrame({
+        "id": [f"e{index:02d}" for index in range(len(rows))], "text": [row[2] for row in rows],
+        "model": [LABELS[index % len(LABELS)] for index in range(len(rows))],
+        "prompt_canon": [row[0] for row in rows], "prompt_evidence": [row[1] for row in rows],
+        "source_dataset": "synthetic/source", "flag_kb_proxy": False, "flag_kb_proxy_after_ruling": False}))
+    selected, excluded, manifest = pool_pretrain.select(official, pool, "sha")
+    # e00 answers p1's topic and e01 shares its pool prompt. e02 has no recovered prompt and is
+    # judged alone; e03 shares only the "none" placeholder with it and stays.
+    assert excluded == ["e00", "e01", "e02"] and "e03" in set(selected["id"])
+    assert manifest["selected_rows"] == len(pool) - 3 and manifest["rows_above_tau"] == 2
+    assert pool_pretrain.apply_selection(pool, excluded, manifest)["id"].tolist() == selected["id"].tolist()
+    with pytest.raises(ValueError):
+        pool_pretrain.apply_selection(pool, excluded[:2], manifest)
+    with pytest.raises(ValueError):
+        pool_pretrain.apply_selection(pool.iloc[1:], excluded[1:], manifest)
+    with pytest.raises(ValueError):
+        pool_pretrain.apply_selection(pool, ["e00", "e00", "e01"], manifest)
+
+
+def test_only_the_audited_pool_release_is_accepted(tmp_path):
+    pool = synthetic_pool(2)
+    pool.to_parquet(tmp_path / "pool.parquet", index=False)
+    with pytest.raises(ValueError, match="audited release"):
+        pool_pretrain.load_pool(tmp_path / "pool.parquet")
+    digest = pool_pretrain.sha256_file(tmp_path / "pool.parquet")
+    assert len(pool_pretrain.load_pool(tmp_path / "pool.parquet", digest)) == len(pool)
+    with pytest.raises(ValueError, match="duplicate"):
+        pool_pretrain.validate_pool(pd.concat([pool, pool.head(1).assign(id="other")]))
+    with pytest.raises(ValueError, match="18 competition labels"):
+        pool_pretrain.validate_pool(pool[pool["model"] != LABELS[0]])
+
+
+def test_a_pass_learns_scores_every_official_row_and_resumes_exactly(tiny, tmp_path):
+    import torch
+
+    status = run(tiny, tmp_path / "straight", eval_every=9)
+    assert status["status"] == "complete" and status["step"] == status["total_steps"] == 27
+    assert status["rows_seen"] == 216 and status["selection"]["kb_proxy_rows"] == 72
+    evaluations = json.loads((tmp_path / "straight" / "evaluations.json").read_text())
+    assert [item["step"] for item in evaluations] == [9, 18, 27]
+    assert evaluations[-1]["log_loss"] < evaluations[0]["log_loss"] < np.log(len(LABELS)) + 0.5
+    scores = pd.read_parquet(tmp_path / "straight" / "official-step000027.parquet")
+    assert scores["id"].tolist() == tiny["official"]["id"].tolist()
+    assert np.allclose(scores.drop(columns="id").sum(axis=1), 1.0)
+    assert evaluations[-1]["balanced_accuracy"] == pytest.approx(pool_pretrain.official_metrics(
+        pool_pretrain.targets_of(tiny["official"]), scores.drop(columns="id").to_numpy())["balanced_accuracy"])
+
+    partial = run(tiny, tmp_path / "resumed", max_steps=10, checkpoint_every=4, eval_every=9)
+    assert partial["status"] == "partial" and partial["step"] == 10 and not partial["stopped_by_deadline"]
+    assert sorted(path.name for path in (tmp_path / "resumed").glob("checkpoint-*")) == [
+        "checkpoint-000008", "checkpoint-000010"]
+    finished = run(tiny, tmp_path / "resumed", resume=tmp_path / "resumed", eval_every=9)
+    assert finished["status"] == "complete" and finished["rows_seen"] == 216
+    assert [item["step"] for item in json.loads((tmp_path / "resumed" / "evaluations.json").read_text())] == [
+        9, 10, 18, 27]
+    straight, resumed = saved_state(tmp_path / "straight"), saved_state(tmp_path / "resumed")
+    assert set(straight) == set(resumed) and any("lora_B" in name for name in straight)
+    assert all(torch.allclose(straight[name], resumed[name], atol=1e-6) for name in straight)
+    # A checkpoint of another configuration is refused.
+    other = pool_pretrain.PretrainConfig(**{**CONFIG.__dict__, "dropout": 0.1})
+    with pytest.raises(ValueError, match="different configuration"):
+        pool_pretrain.train(tiny["official"], tiny["pool"], tiny["manifest"], tiny["model"], tmp_path / "other",
+                            other, device="cpu", resume=tmp_path / "resumed")
+
+
+def test_a_passed_deadline_saves_the_start_and_reports_a_partial_pass(tiny, tmp_path):
+    status = run(tiny, tmp_path / "late", deadline=time.time() - 1)
+    assert status["status"] == "partial" and status["stopped_by_deadline"] and status["step"] == 0
+    assert (tmp_path / "late" / "checkpoint-000000" / "progress.json").is_file()
+    assert status["official"]["log_loss"] > 0
+
+
+def _process(rank, world, port, tiny, output, options):
+    os.environ.update(RANK=str(rank), WORLD_SIZE=str(world), MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
+    accept_synthetic_snapshot()
+    run(tiny, output, **options)
+
+
+def test_two_processes_follow_the_single_process_path(tiny, tmp_path):
+    import torch
+
+    if not torch.distributed.is_available():
+        pytest.skip("torch.distributed is unavailable")
+    run(tiny, tmp_path / "one", max_steps=6)
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    context = multiprocessing.get_context("spawn")
+    workers = [context.Process(target=_process, args=(rank, 2, port, tiny, tmp_path / "two", {"max_steps": 6}))
+               for rank in range(2)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(timeout=300)
+    assert [worker.exitcode for worker in workers] == [0, 0]
+    status = json.loads((tmp_path / "two" / "status.json").read_text())
+    assert status["processes"] == 2 and status["step"] == 6 and status["rows_seen"] == 48
+    one, two = saved_state(tmp_path / "one"), saved_state(tmp_path / "two")
+    assert all(torch.allclose(one[name], two[name], atol=1e-5) for name in one)
+    first = pd.read_parquet(tmp_path / "one" / "official-step000006.parquet").drop(columns="id").to_numpy()
+    second = pd.read_parquet(tmp_path / "two" / "official-step000006.parquet").drop(columns="id").to_numpy()
+    assert np.allclose(first, second, atol=1e-4)
+
+
+def test_benchmark_records_speed_for_each_setting(tiny, tmp_path):
+    results = pool_pretrain.benchmark(tiny["pool"], tiny["model"], tmp_path, CONFIG, [(4, True), (8, False)],
+                                      device="cpu", steps=4, sample=64)
+    assert [(item["micro_batch"], item["gradient_checkpointing"]) for item in results] == [(4, True), (8, False)]
+    assert all(item["seconds_per_row"] > 0 and not item["out_of_memory"] for item in results)
+    report = json.loads((tmp_path / "benchmark-run.json").read_text())
+    assert report["eval_seconds_per_row"] > 0 and len(report["settings"]) == 2

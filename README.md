@@ -31,6 +31,8 @@ The [Gemini pair specialist](docs/gemini-pair.md) tests whether training on Gemi
 3.8 Flash alone recovers the system's errors between the two.
 The [adapted StyleDistance experiment](docs/styledistance-adapt.md) fine-tunes StyleDistance's
 top four layers on the Claude and GLM passages and mixes it into the Claude–GLM specialist.
+[Pool pretraining](docs/pool-pretrain.md) trains the Qwen3-8B-Base adapters on the public Open
+Pool before any official passage is seen: stage 1 of a two-stage adaptation.
 
 ## Local setup
 
@@ -165,5 +167,9 @@ On [Qwen + StyleDistance features](docs/glm-pair-qwen.md) the same matched passa
 classifier from 56.7% to 54.0% (95% interval for the change [−7.7, +2.3]), again tilting it toward
 Flash. Version 2 of that dataset withdrew 1,120 rows built with Kaggle Benchmarks quota; only version
 2 is used from now on (see [external-data.md](docs/external-data.md)).
+[Pool pretraining](docs/pool-pretrain.md) of the Qwen3-8B-Base adapters is running: one
+class-weighted pass over 218,186 passages of the public Open Pool (version 17), bounded by
+Kaggle's session limit and resumable. A probe on two T4s measured 370–400 tokens per second per
+GPU, which puts the pass at about 22 GPU-hours. No result yet.
 The written final deadline is January 13, 2027, while live metadata previously showed
 January 14; plan for the earlier date until the host resolves the discrepancy.
