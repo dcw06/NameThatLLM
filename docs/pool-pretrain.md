@@ -428,8 +428,8 @@ source: the hash checks, `mix`, `reproduce`, the submission check and the rehear
 
 The private notebook `daichongwei06/name-that-llm-pool-mix-submission`, version 1, completed
 on a T4 with Internet off in 37.8 minutes. Its output is kept in
-`artifacts/pool_mix_submission/run/`. **It is not submitted yet:** the competition
-submission is a separate command (below).
+`artifacts/pool_mix_submission/run/`. Running the notebook submits nothing; the competition
+submission was a separate command afterwards (see the result below).
 
 **The adapters reproduce their recorded scores.** On the 4,000 rehearsal rows (2,088
 distinct official passages):
@@ -470,15 +470,36 @@ the incumbent on 175 of 4,000 rows and from the adapters on 1,451. The incumbent
 those very passages, so it is confident on them and carries the mix. On unseen passages its
 confidence is that of its out-of-fold scores, which is what the weight was chosen on.
 
-**To submit** (uses one daily slot; do not repeat it while scoring is pending):
+### Submission result (59071493, November 28, 2026)
+
+Version 1 was submitted once:
 
 ```sh
 .venv/bin/kaggle competitions submit name-that-llm \
   -k daichongwei06/name-that-llm-pool-mix-submission -v 1 -f submission.parquet \
   -m "Incumbent mixed 1:1 with pool-pretrained Qwen adapters (Open Pool v17, step 6380 of 6819)"
-.venv/bin/kaggle competitions submissions name-that-llm
 ```
 
-**Before submitting, read discussion 752084.** 82,167 of the training passages were
-generated through the Kaggle Benchmarks proxy. The pool's card reports that the hosts allow
-training on such public datasets; that thread has still not been read directly here.
+| System | Prompt-grouped | Eight-topic | Public leaderboard |
+| --- | ---: | ---: | ---: |
+| Incumbent (57721458) | 0.4701 | 0.4230 | 0.429 |
+| Equal mix with the pool-pretrained adapters (59071493) | 0.6183 | 0.6009 | **0.573** |
+| Change, in points | +14.82 | +17.79 | **+14.4** |
+
+- **The mix gains 14.4 public points over the incumbent.** That is the gain the prompt
+  column gave (+14.8). The topic column gave more (+17.8).
+- **The level is below both offline estimates:** 4.5 points below the prompt column and 2.8
+  below the topic column. The incumbent's own public score was within 0.6 points of its
+  topic estimate.
+- **The likeliest reading is that the adapters score lower on the hidden test than on the
+  official training passages.** Their offline score (0.5942) is the same in both columns,
+  because they never saw an official passage, and the incumbent's topic estimate held on
+  the leaderboard. The Reading above expected a shortfall of a few points for this reason.
+  This is not measured: only a submission of the adapters alone would show their
+  hidden-test score.
+- **One public score does not settle the size of the shortfall.** It covers an unknown
+  subset of the hidden test.
+
+**Proxy rows.** 82,167 of the training passages were generated through the Kaggle
+Benchmarks proxy (see Source). Discussion 752084 has still not been read directly for this
+document.

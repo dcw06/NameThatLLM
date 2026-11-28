@@ -33,7 +33,8 @@ The [adapted StyleDistance experiment](docs/styledistance-adapt.md) fine-tunes S
 top four layers on the Claude and GLM passages and mixes it into the Claude–GLM specialist.
 [Pool pretraining](docs/pool-pretrain.md) trains the Qwen3-8B-Base adapters on the public Open
 Pool before any official passage is seen: stage 1 of a two-stage adaptation. It scores 0.5942
-on the official passages, and 0.6183 mixed with the incumbent.
+on the official passages, and 0.6183 mixed with the incumbent. That mix is the submitted
+system: **0.573** on the public leaderboard.
 
 ## Local setup
 
@@ -180,7 +181,8 @@ classes and lose 8 points on GLM 5.3. With subject areas held out instead of pro
 (0.6009) is within a point of the adapters alone. An offline
 [submission notebook](docs/pool-pretrain.md#submission-notebook-november-28-2026) for the equal
 mix ran on Kaggle in 38 minutes; rescoring 4,000 official passages there agrees with the
-recorded predictions on 99.9% of rows. It is not submitted yet, and stage 2 (adaptation to the
-official passages) is not run.
+recorded predictions on 99.9% of rows. Submitted (59071493), it scored **0.573** public
+balanced accuracy, +14.4 points over the incumbent's 0.429 and 2.8 to 4.5 points below the
+offline estimates. Stage 2 (adaptation to the official passages) is not run.
 The written final deadline is January 13, 2027, while live metadata previously showed
 January 14; plan for the earlier date until the host resolves the discrepancy.
