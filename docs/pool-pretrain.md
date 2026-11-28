@@ -365,7 +365,120 @@ depend on the split), mix 0.5942 with `v` = ¾ in four folds and ½ in one.
 - **The pool-only score can read high.** It is held out by construction, but the pool was
   filtered with label-level typography of the official passages (see the audit). Public
   reports of the same kind of model put the leaderboard a few points below such a score.
-- **Nothing is submitted yet.** No notebook loads these adapters for scoring. One must keep
-  the guards, and needs about 0.13 s per passage on a T4.
 - **Stage 2 is not run:** two epochs on the official passages, with prompt-grouped
   validation, starting from `checkpoint-006380`.
+
+## Submission notebook (November 28, 2026)
+
+**What it submits.** `(1 − v) · incumbent + v · adapters` on class probabilities, with
+`v` = ½.
+- **The incumbent is refit in the notebook** on every official row, exactly as in its own
+  submission (57721458, public 0.429).
+- **The adapters are fixed.** The notebook scores with `checkpoint-006380` of session 2 and
+  accepts no other file: the frozen recipe pins the SHA-256 of its weights (`260093f2…`).
+- **Scoring is the validated path.** `ntl.pool_submit score` calls the same
+  `Trainer.predict` that produced the official scores above, so the guards act as they did
+  there.
+
+**The weight** is frozen in `artifacts/pool-pretrain/mix-recipe.json`. It is the best of
+{0, ¼, ½, ¾, 1} on all 2,699 official passages, with the adapters' held-out scores and the
+incumbent's out-of-fold scores; ties keep the smaller weight.
+
+| `v` | Incumbent held out by prompt | Incumbent held out by topic |
+| ---: | ---: | ---: |
+| 0 | 0.4701 | 0.4230 |
+| ¼ | 0.5923 | 0.5345 |
+| ½ | **0.6183** | 0.6009 |
+| ¾ | 0.6042 | 0.6031 |
+| 1 | 0.5942 | 0.5942 |
+
+- **The recipe uses the prompt column,** the project's standing rule. Each of the five
+  prompt folds also chose ½ from the other four.
+- **The topic column says the mix may add nothing over the adapters alone.** There ½ is
+  0.67 points above the adapters and ¾ is 0.89 above, and the cross-fitted mix ties them
+  (95% interval for the difference [−1.08, +1.07]). The incumbent's public score (0.429)
+  sits nearer its topic estimate (0.423) than its prompt estimate (0.470), so the topic
+  column may be the better guide to the leaderboard.
+- **Neither column puts ½ below the adapters alone.**
+
+**Notebook.** `scripts/prepare_pool_submission.py` writes a private T4 notebook with
+Internet off. It attaches the competition data and four pinned notebook outputs: the Qwen
+snapshot, the neural wheels, the StyleDistance snapshot and session 2 of this pretraining.
+It embeds only the 19 modules its commands import (0.39 MB). Steps:
+1. `ntl.ensemble fit` and `ntl.claude_glm fit`, as in the incumbent's submission;
+2. `ntl.claude_glm predict --probabilities`, which also saves the incumbent's class
+   probabilities;
+3. `ntl.pool_submit score`, the adapters' class probabilities;
+4. `ntl.pool_submit mix`, which writes `submission.parquet`.
+
+**Rehearsal and reproduction check.** Only when the visible test is small, the notebook
+repeats steps 2 to 4 on 4,000 official passages drawn with replacement. `ntl.pool_submit
+reproduce` then compares the adapters' fresh scores for those passages with the ones session
+2 recorded. The notebook stops, so nothing can be submitted, unless the predicted class
+agrees on at least 97% of rows and the mean absolute difference is at most 0.02. A wrong
+checkpoint, a missing guard or a changed head fails that check; rescoring in other batches
+only changes float16 rounding.
+
+**Local preflight.** The notebook's own cells were run against a fake `/kaggle` tree, with
+the real checkpoint and recorded scores attached. The two model-scoring commands were
+replaced by stand-ins, because NF4 needs CUDA. Everything else ran for real from the embedded
+source: the hash checks, `mix`, `reproduce`, the submission check and the rehearsal.
+
+### Kaggle run (version 1, November 28, 2026)
+
+The private notebook `daichongwei06/name-that-llm-pool-mix-submission`, version 1, completed
+on a T4 with Internet off in 37.8 minutes. Its output is kept in
+`artifacts/pool_mix_submission/run/`. **It is not submitted yet:** the competition
+submission is a separate command (below).
+
+**The adapters reproduce their recorded scores.** On the 4,000 rehearsal rows (2,088
+distinct official passages):
+
+| Check | Result | Limit |
+| --- | ---: | ---: |
+| Predicted class agrees with the recorded scores | 99.875% (5 rows differ) | at least 97% |
+| Mean absolute difference in probability | 0.000017 | at most 0.02 |
+| Largest absolute difference in probability | 0.0024 | none |
+
+- **The guards behave as in session 2's own scorings.** About 33 elements per passage sat
+  at the limit, first in the 7th block; the product inside the MLP peaked at 33,632 and was
+  never bounded; no NaN occurred.
+- **The run used the source in this commit.** All 19 embedded modules in its output are
+  byte-identical to `src/ntl/`, and its recipe is the frozen `mix-recipe.json`.
+
+**Time.** The hidden rerun scores about 4,000 rows; the rehearsal measured that.
+
+| Step | Seconds |
+| --- | ---: |
+| `ntl.ensemble fit` (2,699 rows) | 530 |
+| `ntl.claude_glm fit` | 118 |
+| Incumbent on 4,000 rows | 735 |
+| Adapters on 4,000 rows (21 to load, 471 to score) | 492 |
+| Steps 2 to 4 on 4,000 rows | 1,234 |
+| From the first fit to the end of the rehearsal | 1,943 |
+
+The last row also covers scoring the three visible rows, so the hidden rerun needs slightly
+less: about 32 minutes against the 9-hour limit.
+
+**The submission file is the mix.** `submission.parquet` holds the three visible test ids in
+order, and its labels equal the largest entries of ½ · incumbent + ½ · adapters, recomputed
+locally from the two saved score tables. The mix differs from the incumbent on two of the
+three rows and from the adapters on one.
+
+**The rehearsal's labels say nothing about the hidden test.** There the mix differs from
+the incumbent on 175 of 4,000 rows and from the adapters on 1,451. The incumbent was fit on
+those very passages, so it is confident on them and carries the mix. On unseen passages its
+confidence is that of its out-of-fold scores, which is what the weight was chosen on.
+
+**To submit** (uses one daily slot; do not repeat it while scoring is pending):
+
+```sh
+.venv/bin/kaggle competitions submit name-that-llm \
+  -k daichongwei06/name-that-llm-pool-mix-submission -v 1 -f submission.parquet \
+  -m "Incumbent mixed 1:1 with pool-pretrained Qwen adapters (Open Pool v17, step 6380 of 6819)"
+.venv/bin/kaggle competitions submissions name-that-llm
+```
+
+**Before submitting, read discussion 752084.** 82,167 of the training passages were
+generated through the Kaggle Benchmarks proxy. The pool's card reports that the hosts allow
+training on such public datasets; that thread has still not been read directly here.

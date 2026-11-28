@@ -40,7 +40,7 @@ from threadpoolctl import threadpool_limits
 
 from . import ensemble, neural
 from .constants import LABELS
-from .data import fingerprint_frame, read_test, read_train, write_submission
+from .data import fingerprint_frame, read_test, read_train, write_probabilities, write_submission
 from .encoders import ENCODERS, extract_embeddings
 from .frozen_gemini import load_feature_archive, save_feature_archive
 from .lora import AdapterConfig, validate_plan
@@ -354,9 +354,10 @@ def _device(device: str) -> str:
 
 
 def predict_final(specialist_dir: str | Path, blend_dir: str | Path, test: pd.DataFrame, qwen_path: str | Path,
-                  styledistance_path: str | Path, output: str | Path, device: str = "auto") -> pd.DataFrame:
+                  styledistance_path: str | Path, output: str | Path, device: str = "auto",
+                  probabilities: str | Path | None = None) -> pd.DataFrame:
     """Score every current test row: the current blend's probabilities, redistributed on the
-    Claude and GLM classes by the specialist."""
+    Claude and GLM classes by the specialist. `probabilities` also saves the final scores."""
     specialist = joblib.load(Path(specialist_dir) / "specialist.joblib")  # trusted output of `fit` in this run
     recipe = _checked_recipe(specialist["recipe"])
     blend = joblib.load(Path(blend_dir) / "blend.joblib")
@@ -378,6 +379,8 @@ def predict_final(specialist_dir: str | Path, blend_dir: str | Path, test: pd.Da
     if not np.isfinite(final).all() or not np.allclose(final.sum(axis=1), 1.0):
         raise ValueError("Final scores must be finite probability vectors")
     submission = write_submission(test["id"], np.asarray(LABELS)[final.argmax(axis=1)].tolist(), output)
+    if probabilities is not None:
+        write_probabilities(test["id"], final, probabilities)
     output = Path(output)
     _json(output.with_name(f"{output.stem}_profile.json"),
           {"rows": len(test), "weight": recipe["weight"], "blend_weight": blend_weight,
@@ -454,10 +457,11 @@ def main(argv: list[str] | None = None) -> int:
     predict.add_argument("--styledistance-path", type=Path, required=True)
     predict.add_argument("--output", type=Path, required=True)
     predict.add_argument("--device", default="auto")
+    predict.add_argument("--probabilities", type=Path, help="Also save the final class probabilities here")
     args = parser.parse_args(argv)
     if args.command == "predict":
         predict_final(args.specialist_dir, args.blend_dir, read_test(args.test), args.model_path,
-                      args.styledistance_path, args.output, args.device)
+                      args.styledistance_path, args.output, args.device, probabilities=args.probabilities)
         return 0
     train = read_train(args.train)
     if args.command == "fit":

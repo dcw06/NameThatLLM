@@ -176,7 +176,11 @@ that hold hidden states within 64,000 let the second continue from its step-750 
 On all 2,699 official passages the pool-only adapters reach **0.5942** balanced accuracy, +12.41
 points over the incumbent's 0.4701 (95% interval [+10.14, +14.67]). An equal mix with the
 incumbent reaches **0.6183** (+14.82 points, [+12.89, +16.78]). The adapters gain in 15 of 18
-classes and lose 8 points on GLM 5.3. Nothing is submitted yet: no notebook loads the adapters
-for scoring, and stage 2 (adaptation to the official passages) is not run.
+classes and lose 8 points on GLM 5.3. With subject areas held out instead of prompts, the mix
+(0.6009) is within a point of the adapters alone. An offline
+[submission notebook](docs/pool-pretrain.md#submission-notebook-november-28-2026) for the equal
+mix ran on Kaggle in 38 minutes; rescoring 4,000 official passages there agrees with the
+recorded predictions on 99.9% of rows. It is not submitted yet, and stage 2 (adaptation to the
+official passages) is not run.
 The written final deadline is January 13, 2027, while live metadata previously showed
 January 14; plan for the earlier date until the host resolves the discrepancy.

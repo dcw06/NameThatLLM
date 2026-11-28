@@ -15,6 +15,7 @@ from test_lora import tiny  # noqa: F401  (shared tiny-Qwen fixture)
 
 from ntl import claude_glm, ensemble, lora, lora_final, neural
 from ntl.constants import LABELS
+from ntl.data import read_probabilities
 from ntl.folds import build_fold_manifest, save_fold_manifest
 from ntl.modeling import BaselineConfig, aligned_probabilities
 from ntl.smoke import synthetic_frames
@@ -195,7 +196,8 @@ def test_final_path_redistributes_the_fitted_current_system(tiny, tmp_path, monk
         claude_glm.fit_final(train, tmp_path / "blend", "snapshot", recipe, tmp_path / "specialist", device="cpu")
     test = train[["id", "text"]].sample(n=12, random_state=2).reset_index(drop=True)
     submission = claude_glm.predict_final(tmp_path / "specialist", tmp_path / "blend", test, tiny["model"],
-                                          "snapshot", tmp_path / "submission.parquet", device="cpu")
+                                          "snapshot", tmp_path / "submission.parquet", device="cpu",
+                                          probabilities=tmp_path / "scores" / "probabilities.parquet")
     assert extracted == [len(train), len(test)]
     fitted = joblib.load(tmp_path / "blend" / "blend.joblib")
     specialist = joblib.load(tmp_path / "specialist" / "specialist.joblib")
@@ -203,9 +205,13 @@ def test_final_path_redistributes_the_fitted_current_system(tiny, tmp_path, monk
     current = ensemble._blend(aligned_probabilities(fitted["cpu"], test["text"]),
                               neural._probabilities(fitted["qwen_head"], qwen), current_recipe["weight"])
     q = specialist["head"].predict_proba(np.hstack([qwen, np.stack([lookup[text] for text in test["text"]])]))
-    expected = np.asarray(LABELS)[claude_glm.redistribute(current, q, 0.5).argmax(axis=1)]
+    final = claude_glm.redistribute(current, q, 0.5)
+    expected = np.asarray(LABELS)[final.argmax(axis=1)]
     assert submission["id"].tolist() == test["id"].tolist()
     assert submission.iloc[:, 1].tolist() == expected.tolist()
+    # The saved scores are the redistributed probabilities the labels were taken from.
+    saved = read_probabilities(tmp_path / "scores" / "probabilities.parquet", test["id"].tolist())
+    assert np.allclose(saved, final, atol=1e-6)
     # The specialist belongs to one current system: another fitted blend is refused.
     stale = dict(recipe, current_recipe_sha256="0" * 64)
     joblib.dump(dict(specialist, recipe=stale), tmp_path / "specialist" / "specialist.joblib")

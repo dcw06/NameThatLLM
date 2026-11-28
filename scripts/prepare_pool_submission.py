@@ -1,0 +1,261 @@
+#!/usr/bin/env python3
+"""Prepare the offline submission that mixes the incumbent with the pool-pretrained adapters;
+never push or submit."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import runpy
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SUBMISSION_SLUG = "name-that-llm-pool-mix-submission"
+STYLEDISTANCE_KERNEL = "daichongwei06/name-that-llm-styledistance-model-input/1"
+REHEARSAL_ROWS = 4000
+REHEARSAL_BELOW_ROWS = 1000
+
+
+CHECKPOINT_DISCOVERY = '''\
+# Attach the pretraining notebook's output. Only the checkpoint the mix recipe pins is scored.
+MIX_RECIPE = json.loads(MIX_RECIPE_JSON)
+PINNED = MIX_RECIPE["checkpoint"]
+
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+checkpoint_candidates = sorted(path.parent for path in Path("/kaggle/input").rglob(PINNED["name"] + "/model.pt"))
+if len(checkpoint_candidates) != 1:
+    raise RuntimeError("Attach the output of " + PINNED["kernel"] + " exactly once; found "
+                       + str(checkpoint_candidates))
+CHECKPOINT_DIR = str(checkpoint_candidates[0])
+if file_sha256(checkpoint_candidates[0] / "model.pt") != PINNED["model_sha256"]:
+    raise RuntimeError("The attached checkpoint is not the one the mix recipe pins")
+# The scores that checkpoint's own run recorded for every official passage.
+RECORDED_SCORES = str(checkpoint_candidates[0].parent / f"official-step{PINNED['step']:06d}.parquet")
+if file_sha256(RECORDED_SCORES) != MIX_RECIPE["official_scores_sha256"]:
+    raise RuntimeError("The recorded official scores are not the ones the mix weight was chosen on")
+print("Pinned checkpoint:", CHECKPOINT_DIR, "| step", PINNED["step"], "of", PINNED["total_steps"])
+'''
+
+
+FIT_AND_PREDICT = '''\
+import time
+FIT_DIR = "/kaggle/working/blend-model"
+SPECIALIST_DIR = "/kaggle/working/specialist-model"
+SCORES_DIR = Path("/kaggle/working/scores")
+started = time.perf_counter()
+
+def score_and_mix(test, directory, submission):
+    """Both systems' class probabilities for one test file, then their frozen mix."""
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    # The incumbent: the CPU + frozen-Qwen blend, redistributed by the Claude-GLM specialist.
+    run_runtime("ntl.claude_glm", ["predict", "--specialist-dir", SPECIALIST_DIR, "--blend-dir", FIT_DIR,
+                                   "--test", test, "--model-path", MODEL_DIR,
+                                   "--styledistance-path", STYLEDISTANCE_DIR,
+                                   "--output", str(directory / "incumbent.parquet"),
+                                   "--probabilities", str(directory / "incumbent_probabilities.parquet"),
+                                   "--device", "cuda:0"])
+    # The pool-pretrained adapters and head, exactly as their own run scored the official passages.
+    run_runtime("ntl.pool_submit", ["score", "--test", test, "--model-path", MODEL_DIR,
+                                    "--checkpoint", CHECKPOINT_DIR, "--recipe", MIX_RECIPE_PATH,
+                                    "--output", str(directory / "pool_probabilities.parquet"),
+                                    "--device", "cuda:0"])
+    run_runtime("ntl.pool_submit", ["mix", "--test", test,
+                                    "--incumbent", str(directory / "incumbent_probabilities.parquet"),
+                                    "--pool", str(directory / "pool_probabilities.parquet"),
+                                    "--recipe", MIX_RECIPE_PATH, "--output", submission])
+
+# The incumbent is refit on every official row; the adapters are fixed.
+run_runtime("ntl.ensemble", ["fit", "--train", TRAIN, "--model-path", MODEL_DIR,
+                             "--recipe", RECIPE_PATH, "--output-dir", FIT_DIR, "--device", "cuda:0"])
+print(f"Current system fit after {time.perf_counter() - started:.0f} s")
+run_runtime("ntl.claude_glm", ["fit", "--train", TRAIN, "--blend-dir", FIT_DIR,
+                               "--styledistance-path", STYLEDISTANCE_DIR, "--recipe", SPECIALIST_RECIPE_PATH,
+                               "--output-dir", SPECIALIST_DIR, "--device", "cuda:0"])
+print(f"Specialist fit after {time.perf_counter() - started:.0f} s")
+score_and_mix(TEST, SCORES_DIR, SUBMISSION)
+print(f"Current test scored after {time.perf_counter() - started:.0f} s")
+print(Path("/kaggle/working/submission_profile.json").read_text())
+'''
+
+
+REHEARSAL = f'''\
+# The visible test has a few example rows; the hidden rerun has about 4,000.
+# Only for the small visible file, run the identical scoring path on a {REHEARSAL_ROWS:,}-row
+# workload of official training passages. It times the path, and it checks that the pinned
+# checkpoint gives these passages the scores its own run recorded. The scored rerun skips this.
+import random
+import shutil
+REHEARSAL = {{"ran": False, "current_test_rows": len(test_rows)}}
+if len(test_rows) < {REHEARSAL_BELOW_ROWS}:
+    sampler = random.Random(2026)
+    rehearsal_dir = Path("/tmp/rehearsal")
+    rehearsal_dir.mkdir(parents=True, exist_ok=True)
+    rehearsal_path = rehearsal_dir / "test.csv"
+    sampled = [sampler.choice(train_rows) for _ in range({REHEARSAL_ROWS})]
+    # Each rehearsal row is a copy of one official passage; sources.csv records which.
+    for name, column, key in (("test.csv", "text", "text"), ("sources.csv", "source_id", "id")):
+        with (rehearsal_dir / name).open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=["id", column])
+            writer.writeheader()
+            for index, row in enumerate(sampled):
+                writer.writerow({{"id": f"rehearsal-{{index:05d}}", column: row[key]}})
+    rehearsal_started = time.perf_counter()
+    score_and_mix(str(rehearsal_path), rehearsal_dir, str(rehearsal_dir / "submission.parquet"))
+    REHEARSAL.update(ran=True, rows={REHEARSAL_ROWS},
+                     predict_seconds=time.perf_counter() - rehearsal_started,
+                     run_seconds_including_fit=time.perf_counter() - started)
+    subprocess.run([RUNTIME_PYTHON, "-c", validation_code, str(rehearsal_dir / "submission.parquet"),
+                    str(rehearsal_path), json.dumps(sorted(VALID_LABELS))], check=True, env=RUNTIME_ENV)
+    kept = Path("/kaggle/working/rehearsal")
+    kept.mkdir(parents=True, exist_ok=True)
+    for name in ("incumbent_profile.json", "pool_probabilities_profile.json", "submission_profile.json"):
+        shutil.copy(rehearsal_dir / name, kept / name)
+    Path("/kaggle/working/rehearsal.json").write_text(json.dumps(REHEARSAL, indent=2) + chr(10))
+    # Stops the notebook, so nothing can be submitted, if the scoring path is not the validated one.
+    run_runtime("ntl.pool_submit", ["reproduce", "--scores", str(rehearsal_dir / "pool_probabilities.parquet"),
+                                    "--sources", str(rehearsal_dir / "sources.csv"),
+                                    "--recorded", RECORDED_SCORES, "--recipe", MIX_RECIPE_PATH,
+                                    "--output", "/kaggle/working/reproduction.json"])
+Path("/kaggle/working/rehearsal.json").write_text(json.dumps(REHEARSAL, indent=2) + chr(10))
+print(json.dumps(REHEARSAL, indent=2))
+'''
+
+
+def _embedded(name: str, text: str) -> str:
+    """Cell source that writes one frozen recipe to disk after checking its hash."""
+    lower = name.lower()
+    return (f"{name}_JSON = {text!r}\n"
+            f"assert hashlib.sha256({name}_JSON.encode()).hexdigest() == "
+            f"{hashlib.sha256(text.encode()).hexdigest()!r}\n"
+            f"{name}_PATH = '/kaggle/working/{lower.replace('_', '-')}.json'\n"
+            f"Path({name}_PATH).write_text({name}_JSON, encoding='utf-8')\n")
+
+
+def build(username: str, output_dir: str | Path, current_recipe: str | Path, specialist_recipe: str | Path,
+          mix_recipe: str | Path, *, styledistance_kernel: str = STYLEDISTANCE_KERNEL,
+          slug: str = SUBMISSION_SLUG, title: str = "Name That LLM pool mix submission") -> dict:
+    """GPU notebook with Internet off: refit the incumbent, score with the pinned adapters, mix."""
+    exporter = runpy.run_path(str(ROOT / "scripts" / "build_kaggle_notebooks.py"))
+    helper = runpy.run_path(str(ROOT / "scripts" / "prepare_blend_submission.py"))
+    specialist_helper = runpy.run_path(str(ROOT / "scripts" / "prepare_specialist_submission.py"))
+    pool_helper = runpy.run_path(str(ROOT / "scripts" / "prepare_pool_pretrain.py"))
+    helper["_pinned"](styledistance_kernel, "StyleDistance kernel")
+    texts = {name: Path(path).read_text(encoding="utf-8") for name, path in (
+        ("current", current_recipe), ("specialist", specialist_recipe), ("mix", mix_recipe))}
+    current, specialist, mix = (json.loads(texts[name]) for name in ("current", "specialist", "mix"))
+    if current.get("kind") != "cpu-qwen-blend-recipe" or current.get("weight") != 0.25:
+        raise ValueError("Expected the validated current recipe (weight 0.25)")
+    if specialist.get("kind") != "claude-glm-specialist-recipe":
+        raise ValueError("Expected a frozen Claude-GLM specialist recipe")
+
+    def identity(recipe: dict) -> str:
+        return hashlib.sha256(json.dumps(recipe, sort_keys=True).encode()).hexdigest()
+
+    if specialist.get("current_recipe_sha256") != identity(current):
+        raise ValueError("The specialist recipe was frozen for a different current system")
+    if mix.get("kind") != "pool-mix-recipe" or not 0 < mix.get("weight", 0) <= 1:
+        raise ValueError("Expected a frozen pool mix recipe that gives the adapters some weight")
+    if (mix["incumbent"]["current_recipe_sha256"] != identity(current)
+            or mix["incumbent"]["specialist_recipe_sha256"] != identity(specialist)):
+        raise ValueError("The mix recipe was frozen for a different incumbent")
+    checkpoint = mix["checkpoint"]
+    pool_kernel = helper["_pinned"](checkpoint["kernel"], "Pretraining kernel")
+    sources = exporter["package_sources"]()
+    if "ntl/pool_submit.py" not in sources:
+        raise ValueError("The pool submission module must exist before export")
+    # Kaggle rejects a notebook that embeds the whole package: keep what these commands import.
+    needed = {}
+    for module in ("ensemble", "claude_glm", "pool_submit"):
+        needed.update(pool_helper["needed_sources"](sources, module))
+    dependencies = exporter["dependency_cell"](neural=True)
+    original = 'RUNTIME_DIR = Path("/kaggle/working/ntl_env")'
+    if original not in dependencies:
+        raise ValueError("Shared dependency cell changed; review the runtime location")
+    # Keep the multi-GB environment out of the saved notebook output.
+    dependencies = dependencies.replace(original, 'RUNTIME_DIR = Path("/tmp/ntl_env")')
+    cell = exporter["cell"]
+    cells = [
+        cell("markdown", f'''\
+        # Name That LLM: incumbent mixed with pool-pretrained adapters
+
+        Offline submission notebook. Attach the official competition data and the four pinned
+        input notebooks (Qwen snapshot, StyleDistance snapshot, neural wheels, and the pool
+        pretraining run `{pool_kernel}`). Select **GPU T4 x2** and **Internet off**.
+
+        Two systems score the current `test.csv`. The incumbent (CPU + frozen Qwen3-8B-Base
+        blend with the Claude-GLM specialist) is refit here on every official row. The second
+        is fixed: rank-16 adapters and a head on the same NF4 backbone, pretrained on the
+        public Open Pool (CC BY-SA 4.0) for {checkpoint["rows_seen"]:,} passages and never on
+        an official one; it is `{checkpoint["name"]}` of that run, pinned by hash. The
+        submission is `(1 - v) * incumbent + v * adapters` on class probabilities, with
+        `v = {mix["weight"]}` frozen beforehand on every official passage.
+        '''),
+        cell("code", exporter["bootstrap"](dict(sorted(needed.items())))),
+        cell("code", dependencies),
+        cell("code", exporter["DATA_DISCOVERY"]),
+        cell("code", exporter["MODEL_DISCOVERY"]),
+        cell("code", specialist_helper["STYLEDISTANCE_DISCOVERY"]),
+        cell("code", _embedded("RECIPE", texts["current"]) + _embedded("SPECIALIST_RECIPE", texts["specialist"])
+             + _embedded("MIX_RECIPE", texts["mix"])
+             + "print('Blend weight:', json.loads(RECIPE_JSON)['weight'],\n"
+               "      '| specialist weight:', json.loads(SPECIALIST_RECIPE_JSON)['weight'],\n"
+               "      '| mix weight:', json.loads(MIX_RECIPE_JSON)['weight'])\n"),
+        cell("code", CHECKPOINT_DISCOVERY),
+        cell("code", helper["GPU_PROBE"]),
+        cell("code", FIT_AND_PREDICT),
+        cell("code", exporter["SUBMISSION_CHECK"]),
+        cell("code", REHEARSAL),
+        cell("markdown", '''\
+        Submit this saved version's `submission.parquet`. `submission_profile.json` records how
+        many rows the mix changed from either system; `scores/` holds both systems' profiles,
+        including what the hidden-state guards bounded. `rehearsal.json` records the 4,000-row
+        scoring time, and `reproduction.json` the check against the recorded official scores.
+        '''),
+    ]
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", slug):
+        raise ValueError("Notebook slug must use lowercase letters, digits, and hyphens")
+    kernel_sources = [specialist_helper["MODEL_KERNEL"], specialist_helper["DEPENDENCY_KERNEL"],
+                      styledistance_kernel, pool_kernel]
+    metadata = helper["_metadata"](username, slug, title, gpu=True, internet=False, kernel_sources=kernel_sources)
+    return helper["_write"](Path(output_dir).expanduser().absolute(), cells, metadata, exporter, {
+        "current_recipe_sha256": hashlib.sha256(texts["current"].encode()).hexdigest(),
+        "specialist_recipe_sha256": hashlib.sha256(texts["specialist"].encode()).hexdigest(),
+        "mix_recipe_sha256": hashlib.sha256(texts["mix"].encode()).hexdigest(),
+        "mix_weight": mix["weight"], "checkpoint": {key: checkpoint[key] for key in (
+            "kernel", "name", "step", "total_steps", "model_sha256")},
+        "kernel_sources": kernel_sources, "embedded_modules": sorted(needed),
+        "rehearsal_rows": REHEARSAL_ROWS, "rehearsal_below_rows": REHEARSAL_BELOW_ROWS})
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--username", required=True)
+    parser.add_argument("--output-dir", type=Path, default=ROOT / "artifacts" / "pool_mix_submission")
+    parser.add_argument("--current-recipe", type=Path, default=ROOT / "artifacts" / "qwen-blend" / "recipe.json")
+    parser.add_argument("--specialist-recipe", type=Path, default=ROOT / "artifacts" / "claude-glm" / "recipe.json")
+    parser.add_argument("--mix-recipe", type=Path, default=ROOT / "artifacts" / "pool-pretrain" / "mix-recipe.json")
+    parser.add_argument("--styledistance-kernel", default=STYLEDISTANCE_KERNEL, help="owner/slug/version")
+    parser.add_argument("--slug", default=SUBMISSION_SLUG)
+    parser.add_argument("--title", default="Name That LLM pool mix submission")
+    args = parser.parse_args(argv)
+    try:
+        result = build(args.username, args.output_dir, args.current_recipe, args.specialist_recipe,
+                       args.mix_recipe, styledistance_kernel=args.styledistance_kernel, slug=args.slug,
+                       title=args.title)
+    except (ValueError, OSError, KeyError) as exc:
+        parser.error(str(exc))
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

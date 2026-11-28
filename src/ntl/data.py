@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 from typing import Sequence
 
+import numpy as np
 import pandas as pd
 
 from .constants import LABELS
@@ -161,3 +162,30 @@ def write_submission(
     submission.to_parquet(destination, index=False)
     validate_submission(pd.read_parquet(destination), ids)
     return submission
+
+
+def write_probabilities(ids: Sequence[str] | pd.Series, probabilities: np.ndarray, path: str | Path) -> pd.DataFrame:
+    """One row per id and one `probability::<label>` column per label, in the given row order."""
+    ids, probabilities = list(ids), np.asarray(probabilities, dtype=np.float64)
+    if probabilities.shape != (len(ids), len(LABELS)) or len(set(ids)) != len(ids):
+        raise ValueError("Expected one row of 18 class probabilities for each distinct id")
+    if not np.isfinite(probabilities).all() or not np.allclose(probabilities.sum(axis=1), 1.0):
+        raise ValueError("Scores must be finite probability vectors")
+    frame = pd.DataFrame(probabilities, columns=[f"probability::{label}" for label in LABELS])
+    frame.insert(0, "id", ids)
+    destination = Path(path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    frame.to_parquet(destination, index=False)
+    return frame
+
+
+def read_probabilities(path: str | Path, ids: Sequence[str] | pd.Series) -> np.ndarray:
+    """The saved probability rows for exactly these ids, in exactly this order."""
+    frame = pd.read_parquet(path)
+    columns = [f"probability::{label}" for label in LABELS]
+    if list(frame.columns) != ["id", *columns] or frame["id"].astype(str).tolist() != list(ids):
+        raise ValueError(f"{path} does not hold the 18 class probabilities of these rows in this order")
+    probabilities = frame[columns].to_numpy(dtype=np.float64)
+    if not np.isfinite(probabilities).all() or not np.allclose(probabilities.sum(axis=1), 1.0):
+        raise ValueError(f"{path} does not hold finite probability vectors")
+    return probabilities
