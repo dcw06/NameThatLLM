@@ -173,6 +173,11 @@ def test_a_pass_learns_scores_every_official_row_and_resumes_exactly(tiny, tmp_p
     assert evaluations[-1]["balanced_accuracy"] == pytest.approx(pool_pretrain.official_metrics(
         pool_pretrain.targets_of(tiny["official"]), scores.drop(columns="id").to_numpy())["balanced_accuracy"])
 
+    records = [json.loads(line) for line in (tmp_path / "straight" / "log.jsonl").read_text().splitlines()]
+    assert [record["step"] for record in records] == [9, 18, 20, 27]
+    assert all(set(record["guards"]) == {"peak", "saturated", "nan", "first_block"} for record in records)
+    assert status["saturated_elements"] == dict.fromkeys(pool_pretrain.GUARDS, 0) and "guards" in evaluations[0]
+
     partial = run(tiny, tmp_path / "resumed", max_steps=10, checkpoint_every=4, eval_every=9)
     assert partial["status"] == "partial" and partial["step"] == 10 and not partial["stopped_by_deadline"]
     assert sorted(path.name for path in (tmp_path / "resumed").glob("checkpoint-*")) == [
@@ -189,6 +194,81 @@ def test_a_pass_learns_scores_every_official_row_and_resumes_exactly(tiny, tmp_p
     with pytest.raises(ValueError, match="different configuration"):
         pool_pretrain.train(tiny["official"], tiny["pool"], tiny["manifest"], tiny["model"], tmp_path / "other",
                             other, device="cpu", resume=tmp_path / "resumed")
+
+
+def test_guards_bound_hidden_states_count_what_they_bound_and_are_exact_within_range(tiny):
+    import torch
+
+    texts = tiny["pool"]["text"].tolist()[:6]
+
+    def logits(limit):
+        trainer = pool_pretrain.Trainer(tiny["model"], pool_pretrain.PretrainConfig(
+            **{**CONFIG.__dict__, "clamp_hidden": limit}), "cpu")
+        trainer.module.eval()
+        with torch.inference_mode():
+            encoded = {key: trainer._encode(texts)[key] for key in ("input_ids", "attention_mask")}
+            output = trainer.module.backbone(**encoded, output_hidden_states=True, use_cache=False)
+            return trainer, trainer.module(**encoded), [state.clone() for state in output.hidden_states]
+
+    wide, reference, _ = logits(6.4e4)
+    report = wide.guard_report()
+    assert sum(report["saturated"].values()) == 0 and report["first_block"] is None
+    assert 0 < report["peak"]["block_output"] < 6.4e4 and set(report["peak"]) == set(pool_pretrain.GUARDS)
+    assert wide.guard_report()["peak"]["block_output"] == 0  # the report resets the counters
+    _, unguarded, _ = logits(1e30)
+    assert torch.equal(reference, unguarded)
+    tight, bounded, hidden = logits(0.05)
+    report = tight.guard_report()
+    assert not torch.equal(bounded, reference)
+    assert report["saturated"]["block_output"] > 0 and report["first_block"] == 0
+    assert report["peak"]["block_output"] == pytest.approx(0.05) and report["peak"]["after_attention"] == pytest.approx(0.05)
+    # transformers records each block's raw output, before the guard: the head must bound what it reads.
+    assert max(float(state.abs().max()) for state in hidden[1:-1]) > 0.05
+    # An infinite value entering the first block ends as finite scores, and the NaN it causes is
+    # counted. The first block's recorded output is NaN there, and the head reads that depth.
+    with torch.no_grad():
+        wide.module.backbone.get_input_embeddings().weight[4] = float("inf")
+    with torch.inference_mode():
+        encoded = wide._encode(texts)
+        scores = wide.module(input_ids=encoded["input_ids"], attention_mask=encoded["attention_mask"])
+    report = wide.guard_report()
+    assert torch.isfinite(scores).all() and sum(report["nan"].values()) > 0 and report["first_block"] == 0
+
+
+def test_non_finite_gradients_stop_training_with_the_dedicated_error(tiny):
+    import torch
+
+    trainer = pool_pretrain.Trainer(tiny["model"], CONFIG, "cpu")
+    with torch.no_grad():
+        trainer.module.linear.weight.fill_(float("nan"))
+    texts, targets = tiny["pool"]["text"].tolist(), pool_pretrain.targets_of(tiny["pool"])
+    steps = pool_pretrain.schedule(trainer.lengths(texts), CONFIG)
+    with pytest.raises(pool_pretrain.NonFiniteTraining):
+        trainer.train_step(steps[0], 0, len(steps), texts, targets, np.ones(len(texts)))
+    assert issubclass(pool_pretrain.NonFiniteTraining, RuntimeError) and pool_pretrain.NON_FINITE_EXIT == 3
+
+
+def test_a_resumed_pass_accepts_only_declared_configuration_changes(tiny, tmp_path):
+    run(tiny, tmp_path / "run", max_steps=4)
+    lower = pool_pretrain.PretrainConfig(**{**CONFIG.__dict__, "clamp_hidden": 5.0e4})
+
+    def resume(**options):
+        return pool_pretrain.train(tiny["official"], tiny["pool"], tiny["manifest"], tiny["model"], tmp_path / "run",
+                                   lower, device="cpu", resume=tmp_path / "run", max_steps=6, **options)
+
+    with pytest.raises(ValueError, match="different configuration"):
+        resume()
+    with pytest.raises(ValueError, match="different configuration"):
+        resume(changed=("dropout",))
+    status = resume(changed=("clamp_hidden",))
+    assert status["step"] == 6 and status["config_changes"] == [
+        {"step": 4, "changed": {"clamp_hidden": [6.4e4, 5.0e4]}}]
+    progress = json.loads((tmp_path / "run" / "checkpoint-000006" / "progress.json").read_text())
+    assert progress["config_changes"] == status["config_changes"] and progress["identity"]["config"]["clamp_hidden"] == 5.0e4
+    # Continuing under the new configuration needs no further declaration, and keeps the record.
+    again = pool_pretrain.train(tiny["official"], tiny["pool"], tiny["manifest"], tiny["model"], tmp_path / "run",
+                                lower, device="cpu", resume=tmp_path / "run", max_steps=8)
+    assert again["step"] == 8 and again["config_changes"] == status["config_changes"]
 
 
 def test_a_passed_deadline_saves_the_start_and_reports_a_partial_pass(tiny, tmp_path):

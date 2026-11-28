@@ -45,7 +45,7 @@ def test_training_notebook_is_private_offline_and_pins_pool_and_selection(select
     assert metadata["kernel_sources"] == [helper.MODEL_KERNEL, helper.DEPENDENCY_KERNEL]
     manifest = json.loads((tmp_path / "bundle" / "bundle-manifest.json").read_text())
     assert manifest["submitted"] is False and manifest["pool_sha256"] == pool_pretrain.POOL_SHA256
-    assert manifest["settings"]["MICRO_BATCH"] == 32 and manifest["settings"]["TRAIN_HOURS"] == 11.25
+    assert manifest["settings"]["MICRO_BATCH"] == 32 and manifest["settings"]["TRAIN_HOURS"] == 11.4
     source = code(tmp_path / "bundle")
     assert f"POOL_SHA256 = {pool_pretrain.POOL_SHA256!r}" in source and "not the audited release" in source
     excluded = (selection / "excluded_ids.json").read_text()
@@ -72,6 +72,13 @@ def test_resumed_session_attaches_the_pinned_earlier_notebook(selection, tmp_pat
     assert metadata["kernel_sources"][-1] == "example_user/pool-pretrain-a/1"
     source = code(tmp_path / "second")
     assert "RESUME_KERNEL = 'example_user/pool-pretrain-a/1'" in source and '"--resume", resume' in source
+    assert "CHANGED = []" in source and "if 3 in codes or attempt > MAX_RESTARTS" in source
+    helper.build("example_user", tmp_path / "guarded", "train", "pool-pretrain-b", "Pool pretrain b",
+                 selection_dir=selection, resume_kernel="example_user/pool-pretrain-a/1", changed=("clamp_hidden",))
+    assert "CHANGED = ['clamp_hidden']" in code(tmp_path / "guarded")
+    with pytest.raises(ValueError, match="only when resuming"):
+        helper.build("example_user", tmp_path / "x", "train", "s", "t", selection_dir=selection,
+                     changed=("clamp_hidden",))
     with pytest.raises(ValueError, match="owner/slug/version"):
         helper.build("example_user", tmp_path / "x", "train", "s", "t", selection_dir=selection,
                      resume_kernel="example_user/pool-pretrain-a")

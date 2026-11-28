@@ -83,7 +83,7 @@ This section was written before any training run.
 | --- | --- |
 | Backbone | Pinned `Qwen/Qwen3-8B-Base`, first 24 blocks, NF4 with float16 compute, at most 512 tokens: the frozen recipe's loading |
 | Adapters | Rank 16, `alpha` 32, dropout 0.05, on all seven projections of all 24 blocks |
-| Head | New: masked mean of blocks 2, 4, 6, 8, 12, 16, 20 and 24, a LayerNorm each, concatenated, one linear layer to 18 classes |
+| Head | New: masked mean of blocks 2, 4, 6, 8, 12, 16, 20 and 24, a LayerNorm each, concatenated, one linear layer to 18 classes. Block 24, the last retained one, is read after the backbone's final norm, as `transformers` records it |
 | Loss | Cross-entropy with per-passage weights that give every class the same total weight |
 | Optimizer | AdamW, 1e-4 for adapters (weight decay 0.01) and 1e-3 for the head, gradient clipping at 1.0, gradient scaling |
 | Schedule | One pass: linear warmup over the first 5% of steps, then cosine decay to zero |
@@ -99,8 +99,8 @@ masks are defined by step and micro-batch, not by process, so one GPU and two GP
 the same path up to float rounding. A local test checks this on a small model.
 
 **The pass is bounded and resumable.** Kaggle stops a notebook at 12 hours.
-- **Stop.** Training stops 11.25 hours after the notebook starts. The final scoring and
-  saving follow.
+- **Stop.** Training stops 11.25 hours after the notebook starts (11.4 from session 2 on).
+  The final scoring and saving follow.
 - **Checkpoint.** Adapters, head, optimizer and gradient scaler are saved every 250 steps and
   at the stop. The two newest checkpoints are kept.
 - **Resume.** A later session continues at the same optimizer step, and refuses a checkpoint
@@ -108,6 +108,8 @@ the same path up to float rounding. A local test checks this on a small model.
   resumed pass ends with the same weights as an uninterrupted one.
 - **Failure.** If a process fails, the notebook restarts from its last checkpoint, at most
   twice. If that fails too, it still ends normally, so the checkpoint is kept as output.
+  A stop for non-finite gradients is not restarted (from session 2 on): the same checkpoint
+  fails the same way.
 
 **Reported:**
 - balanced accuracy, accuracy and log loss on all 2,699 official passages, at about each
@@ -134,8 +136,8 @@ PYTHONPATH=src .venv/bin/python scripts/prepare_pool_pretrain.py --username daic
 kaggle kernels push -p artifacts/pool_pretrain_a       # private; session 1
 ```
 
-A second session continues from the first one's checkpoint: the same command with a new slug
-and `--resume-kernel daichongwei06/name-that-llm-pool-pretrain-a/1`.
+A later session continues from an earlier one's checkpoint: the same command with a new slug
+and `--resume-kernel OWNER/SLUG/VERSION` (see session 2 below).
 
 ## Probe (Kaggle T4 x2, November 27, 2026)
 
@@ -178,10 +180,77 @@ after the failed micro-batch 16 and inherited its unreleased memory, so its out-
 result says nothing. The benchmark now releases memory after a failure. The setting was not
 rerun: checkpointing stays on.
 
-## Run: session 1 (launched November 27, 2026)
+## Run: session 1 (November 27, 2026): stopped at step 983
 
-The private notebook `daichongwei06/name-that-llm-pool-pretrain-a` (version 1) runs the pass
-with micro-batch 16, two micro-batches per step, 6,819 steps in the pass, a checkpoint every
-250 steps, and all official passages scored every 1,704 steps and at the stop.
+The private notebook `daichongwei06/name-that-llm-pool-pretrain-a` (version 1) ran the pass
+with micro-batch 16, two micro-batches per step and 6,819 steps in the pass.
+
+**It stopped after about three hours with non-finite gradients.** Its last checkpoint, at step
+750 (24,000 passages), is intact.
+
+| Step | Learning rate (share of peak) | Mean objective | Skipped steps so far |
+| ---: | ---: | ---: | ---: |
+| 20 | 0.06 | 2.94 | 0 |
+| 200 | 0.59 | 2.17 | 0 |
+| 500 | 1.00 | 1.77 | 2 |
+| 700 | 0.99 | 1.64 | 2 |
+| 940 | 0.98 | 1.47 | 2 |
+| 960 | 0.98 | 1.51 | 3 |
+| 980 | 0.98 | 1.56 | 18 |
+
+- **Until step 960 the pass trained normally:** the objective fell from 2.94 to 1.47, at
+  0.20 s per passage with both GPUs (median), and two steps were skipped.
+- **From about step 965 most steps had non-finite gradients:** 15 of the 20 steps from 960 to
+  980. The run stops when more than 20 steps, and more than 2% of them, have been skipped.
+  That happened at step 983.
+- **It is deterministic.** The notebook restarted twice from the step-750 checkpoint and
+  stopped at the same place each time (steps 982 and 984).
+- **No official passage was scored:** the first scoring point was step 1,704.
+
+**Reading.** A skipped step halves the gradient scale, so an overflow of scaled gradients
+ends after a few skips. Skips that continue through fifteen halvings point to non-finite
+values in the forward pass instead. A T4 computes in float16, whose largest value is 65,504. One overflowing
+passage among a step's 32 makes the whole step's gradient non-finite, so an overflow rate of
+a few percent of passages is enough to stop every step. Where the overflow happens was not
+measured in session 1; the guards below record it.
+
+## Hidden-state guards (from session 2)
+
+Three guards in each block keep hidden states finite. Each holds magnitudes at 64,000 and
+replaces a NaN by zero:
+- the product inside the MLP, before `down_proj`;
+- the sum after attention, as the block's second norm reads it;
+- the block's output.
+
+The norms compute in float32, so a bounded input always gives a finite output. A bounded
+element passes no gradient. The head bounds the states it reads in the same way, because
+`transformers` records each block's output before the guards act. Values within the limit are
+unchanged: a local test checks that scores are identical with and without the guards.
+
+**What the guards record,** in every log line and every scoring: per place, the largest
+magnitude, the number of bounded elements and of NaNs, and the first block that needed
+bounding. This is what will show where the overflow is and how often it happens.
+
+**The guards apply in scoring too,** so any later use of these adapters on a T4 must keep them.
+
+**The step-750 checkpoint continues under the changed configuration.** A resumed pass refuses
+a checkpoint from another configuration unless the changed fields are declared
+(`--changed clamp_hidden`). The change is recorded in every later checkpoint.
+
+## Run: session 2 (launched November 28, 2026)
+
+The private notebook `daichongwei06/name-that-llm-pool-pretrain-b` (version 1) continues from
+session 1's step-750 checkpoint with the guards, a checkpoint every 250 steps, and all
+official passages scored every 1,705 steps and at the stop. The remaining 6,069 steps need
+about 10.8 hours at session 1's speed, against about 11 hours of training time.
+
+```sh
+PYTHONPATH=src .venv/bin/python scripts/prepare_pool_pretrain.py --username daichongwei06 --mode train \
+  --slug name-that-llm-pool-pretrain-b --title "Name That LLM pool pretrain b" \
+  --micro-batch 16 --step-batches 2 --checkpoint-every 250 --eval-every 1705 \
+  --resume-kernel daichongwei06/name-that-llm-pool-pretrain-a/1 --changed clamp_hidden \
+  --output-dir artifacts/pool_pretrain_b
+kaggle kernels push -p artifacts/pool_pretrain_b       # private; session 2
+```
 
 Results are added here when the session ends.

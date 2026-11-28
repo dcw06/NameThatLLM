@@ -10,6 +10,11 @@ adapters, head and optimizer, and a later session continues at the same optimize
 optimizer step is always `step_batches` micro-batches, shared between however many GPUs run it,
 so one GPU and two GPUs follow the same optimization path.
 
+A T4 computes in float16, whose largest value is 65,504. Adapted Qwen hidden states reach that
+range, and one overflowing passage makes a whole step's gradient non-finite. Three guards per
+block therefore keep hidden states finite (see `Trainer._install_guards`) and count how often
+they act. They apply in training and in scoring alike.
+
 Pool prompts with a passage closer to an official passage than the competition-only topic
 threshold stay out entirely (docs/external-data.md, rule 2), so prompt-grouped validation of
 anything built on these adapters stays clean.
@@ -44,6 +49,7 @@ POOL_COLUMNS = ("id", "text", "model", "prompt_canon", "prompt_evidence", "sourc
                 "flag_kb_proxy", "flag_kb_proxy_after_ruling")
 QUANTILE = 0.95
 CHECK_EVERY = 10
+NON_FINITE_EXIT = 3
 
 
 @dataclass(frozen=True)
@@ -65,6 +71,8 @@ class PretrainConfig:
     step_batches: int = 2
     max_grad_norm: float = 1.0
     gradient_checkpointing: bool = True
+    # Hidden states are kept within this magnitude; float16 overflows above 65,504.
+    clamp_hidden: float = 6.4e4
     eval_batch: int = 32
     seed: int = 2026
 
@@ -73,14 +81,23 @@ class PretrainConfig:
             raise ValueError("Adapter sizes and batches must be positive")
         if min(self.adapter_learning_rate, self.head_learning_rate) <= 0 or self.weight_decay < 0:
             raise ValueError("Learning rates must be positive and weight decay nonnegative")
-        if not 0 <= self.dropout < 1 or not 0 <= self.warmup_fraction < 1 or self.max_grad_norm <= 0:
-            raise ValueError("Invalid dropout, warmup fraction or gradient norm")
+        if (not 0 <= self.dropout < 1 or not 0 <= self.warmup_fraction < 1 or self.max_grad_norm <= 0
+                or self.clamp_hidden <= 0):
+            raise ValueError("Invalid dropout, warmup fraction, gradient norm or hidden-state limit")
         if not self.readout_layers or max(self.readout_layers) > self.retained_layers:
             raise ValueError("Readout layers must be retained decoder blocks")
 
     @property
     def rows_per_step(self) -> int:
         return self.micro_batch * self.step_batches
+
+
+GUARDS = ("block_output", "after_attention", "mlp_product")
+
+
+class NonFiniteTraining(RuntimeError):
+    """Too many optimizer steps had non-finite gradients. A rerun from the same checkpoint
+    fails the same way, so the notebook must not restart it."""
 
 
 def _json(path: Path, value: dict | list) -> None:
@@ -220,6 +237,11 @@ def learning_rate_factor(step: int, total: int, warmup_fraction: float) -> float
     return 0.5 * (1 + math.cos(math.pi * (step - warmup) / max(1, total - warmup)))
 
 
+def _bounded(torch, tensor, limit: float):
+    """The tensor with NaN replaced by zero and every magnitude held at the limit."""
+    return torch.clamp(torch.nan_to_num(tensor, nan=0.0), min=-limit, max=limit)
+
+
 def _classifier(torch, backbone, config: PretrainConfig, device):
     class Classifier(torch.nn.Module):
         def __init__(self):
@@ -233,8 +255,13 @@ def _classifier(torch, backbone, config: PretrainConfig, device):
         def forward(self, input_ids, attention_mask):
             output = self.backbone(input_ids=input_ids, attention_mask=attention_mask,
                                    output_hidden_states=True, use_cache=False)
-            # hidden_states[k] is block k's output, before the final norm.
-            pooled = neural.masked_layer_mean(output.hidden_states, attention_mask, config.readout_layers)
+            # hidden_states[k] is block k's output. The last retained block is the exception:
+            # transformers records it after the backbone's final norm. The recorded states are
+            # the blocks' raw outputs, taken before the guards act, so they are bounded here
+            # exactly as the next block receives them.
+            states = {layer: _bounded(torch, output.hidden_states[layer], config.clamp_hidden)
+                      for layer in config.readout_layers}
+            pooled = neural.masked_layer_mean(states, attention_mask, config.readout_layers)
             parts = pooled.view(pooled.shape[0], len(self.norms), -1)
             return self.linear(torch.cat([norm(parts[:, index]) for index, norm in enumerate(self.norms)], dim=-1))
 
@@ -270,6 +297,7 @@ class Trainer:
         adapted = get_peft_model(backbone, LoraConfig(
             r=config.rank, lora_alpha=config.alpha, lora_dropout=config.dropout, bias="none",
             target_modules=rf"(?:.*\.)?layers\.(?:{layers})\.(?:self_attn|mlp)\.(?:{modules})"))
+        self._install_guards()
         self.module = _classifier(torch, adapted, config, self.device)
         self.parallel = self.module
         if self.world > 1:
@@ -291,6 +319,55 @@ class Trainer:
             {"params": head, "lr": config.head_learning_rate, "weight_decay": 0.0}])
         self.scaler = torch.amp.GradScaler("cuda", enabled=self.cuda)
         self.skipped, self.calls = 0, 0
+
+    def _install_guards(self) -> None:
+        """Keep every block's hidden states finite and within `clamp_hidden`.
+
+        Three places per block are bounded, and a NaN there becomes zero: the product inside
+        the MLP, the sum after attention as the second norm reads it, and the block's output.
+        The norms compute in float32, so a bounded input always gives a finite output. A
+        bounded element passes no gradient. The head bounds the states it reads in the same
+        way, because `transformers` records each block's output before these guards act. The counters record, per place, the largest
+        magnitude seen, the elements that were bounded and the NaNs, and the first block that
+        needed it. They are filled on passes without gradients (scoring, and the first pass of
+        gradient checkpointing), which see the same values as the passes with gradients.
+        """
+        torch, limit = self.torch, self.config.clamp_hidden
+        self.guard_stats = torch.zeros((len(GUARDS), 3), dtype=torch.float64, device=self.device)
+        self.guard_first = torch.full((), float("inf"), dtype=torch.float64, device=self.device)
+
+        def bounded(tensor, place: int, block: int):
+            result = _bounded(torch, tensor, limit)
+            if not torch.is_grad_enabled() or not self.config.gradient_checkpointing:
+                with torch.no_grad():
+                    magnitude = result.abs()
+                    saturated, nans = (magnitude >= limit).sum(), (tensor != tensor).sum()
+                    self.guard_stats[place, 0] = torch.maximum(self.guard_stats[place, 0], magnitude.amax())
+                    self.guard_stats[place, 1] += saturated
+                    self.guard_stats[place, 2] += nans
+                    self.guard_first.copy_(torch.where(saturated + nans > 0, torch.clamp(
+                        self.guard_first, max=float(block)), self.guard_first))
+            return result
+
+        for index, block in enumerate(self.backbone.layers):
+            block.mlp.down_proj.register_forward_pre_hook(
+                lambda module, args, index=index: (bounded(args[0], 2, index), *args[1:]))
+            block.post_attention_layernorm.register_forward_pre_hook(
+                lambda module, args, index=index: (bounded(args[0], 1, index), *args[1:]))
+            block.register_forward_hook(
+                lambda module, args, output, index=index: (bounded(output[0], 0, index), *output[1:])
+                if isinstance(output, tuple) else bounded(output, 0, index))
+
+    def guard_report(self) -> dict:
+        """What the guards saw on every process since the last report; resets the counters."""
+        stats, first = self.guard_stats.cpu().numpy().copy(), float(self.guard_first)
+        self.guard_stats.zero_()
+        self.guard_first.fill_(float("inf"))
+        peaks = self.reduce(stats[:, 0].tolist(), "max")
+        saturated, nans = self.reduce(stats[:, 1].tolist()), self.reduce(stats[:, 2].tolist())
+        first = self.reduce([first], "min")[0]
+        return {"peak": dict(zip(GUARDS, peaks)), "saturated": dict(zip(GUARDS, map(int, saturated))),
+                "nan": dict(zip(GUARDS, map(int, nans))), "first_block": int(first) if math.isfinite(first) else None}
 
     def set_checkpointing(self, enabled: bool) -> None:
         if enabled:
@@ -376,7 +453,7 @@ class Trainer:
             # lowers its scale. Without a scaler (CPU) nothing can overflow, so it is an error.
             self.skipped += 1
             if not self.cuda or (self.skipped > 20 and self.skipped > 0.02 * self.calls):
-                raise ValueError(f"Non-finite gradients in {self.skipped} of {self.calls} optimizer steps")
+                raise NonFiniteTraining(f"Non-finite gradients in {self.skipped} of {self.calls} optimizer steps")
         self.scaler.step(self.optimizer)
         self.scaler.update()
         self.optimizer.zero_grad(set_to_none=True)
@@ -464,8 +541,14 @@ def official_metrics(targets: np.ndarray, probabilities: np.ndarray) -> dict:
 def train(official: pd.DataFrame, selected: pd.DataFrame, manifest: dict, model_path: str | Path,
           output_dir: str | Path, config: PretrainConfig, *, device: str = "cuda:0",
           deadline: float | None = None, max_steps: int | None = None, resume: str | Path | None = None,
-          checkpoint_every: int = 0, eval_every: int = 0, log_every: int = 20) -> dict | None:
-    """One bounded stretch of the pass. Returns the status on rank 0."""
+          checkpoint_every: int = 0, eval_every: int = 0, log_every: int = 20,
+          changed: tuple[str, ...] = ()) -> dict | None:
+    """One bounded stretch of the pass. Returns the status on rank 0.
+
+    A checkpoint is continued only under its own configuration, pool, selection and schedule.
+    `changed` names configuration fields that are deliberately different from now on; each
+    such change is recorded in every later checkpoint.
+    """
     trainer = Trainer(model_path, config, device)
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
@@ -478,14 +561,23 @@ def train(official: pd.DataFrame, selected: pd.DataFrame, manifest: dict, model_
                 "pool_sha256": manifest["pool_sha256"], "selected_ids_sha256": manifest["selected_ids_sha256"],
                 "schedule_sha256": hashlib.sha256(np.ascontiguousarray(steps, dtype=np.int64).tobytes()).hexdigest(),
                 "train_fingerprint": fingerprint_frame(official)}
-    first, rows_seen, seconds, evaluations = 0, 0, 0.0, []
+    first, rows_seen, seconds, evaluations, changes = 0, 0, 0.0, [], []
     source = latest_checkpoint(resume) if resume is not None else None
     if resume is not None and source is None:
         raise ValueError("No complete checkpoint to resume from")
     if source is not None:
         progress = trainer.load(source)
-        if progress["identity"] != identity:
+        saved = progress["identity"]
+
+        def comparable(value: dict) -> dict:
+            return {**value, "config": {key: item for key, item in value["config"].items() if key not in changed}}
+
+        if comparable(saved) != comparable(identity):
             raise ValueError("The checkpoint belongs to a different configuration, pool or schedule")
+        differing = {key: [saved["config"].get(key), identity["config"][key]] for key in changed
+                     if saved["config"].get(key) != identity["config"][key]}
+        changes = progress.get("config_changes", []) + (
+            [{"step": progress["step"], "changed": differing}] if differing else [])
         first, rows_seen, seconds = progress["step"], progress["rows_seen"], progress["train_seconds"]
         previous = Path(resume) / "evaluations.json"
         if previous.is_file():
@@ -496,7 +588,7 @@ def train(official: pd.DataFrame, selected: pd.DataFrame, manifest: dict, model_
     def progress_record(step: int) -> dict:
         return {"step": step, "total_steps": total, "rows_seen": rows_seen, "pool_rows": len(selected),
                 "fraction": step / total, "train_seconds": seconds, "processes": trainer.world,
-                "skipped_steps": trainer.skipped, "identity": identity}
+                "skipped_steps": trainer.skipped, "config_changes": changes, "identity": identity}
 
     # A checkpoint or evaluation already present at the starting step is not repeated.
     saved_at = first if source is not None and source.parent.resolve() == output.resolve() else -1
@@ -521,12 +613,13 @@ def train(official: pd.DataFrame, selected: pd.DataFrame, manifest: dict, model_
             return
         started = time.perf_counter()
         probabilities = trainer.predict(official_texts, output, f"official-{step:06d}")
+        guards = trainer.guard_report()
         if main:
             frame = pd.DataFrame(probabilities, columns=[f"probability::{label}" for label in LABELS])
             frame.insert(0, "id", official["id"].to_numpy())
             frame.to_parquet(output / f"official-step{step:06d}.parquet", index=False)
             record = {"step": step, "rows_seen": rows_seen, "fraction": step / total,
-                      **official_metrics(official_targets, probabilities),
+                      **official_metrics(official_targets, probabilities), "guards": guards,
                       "eval_seconds": time.perf_counter() - started}
             evaluations.append(record)
             _json(output / "evaluations.json", evaluations)
@@ -544,6 +637,32 @@ def train(official: pd.DataFrame, selected: pd.DataFrame, manifest: dict, model_
         torch.cuda.reset_peak_memory_stats(trainer.device)
     last = total if max_steps is None else min(total, max_steps)
     step, stopped, objective, counted, since, window = first, False, 0.0, 0, 0, 0.0
+    saturated = dict.fromkeys(GUARDS, 0)
+
+    def log() -> None:
+        """Close the current stretch of steps: one record, on every process in step."""
+        nonlocal objective, counted, since, window, seconds
+        if not since:
+            return
+        objective, counted = trainer.reduce([objective, float(counted)])
+        guards = trainer.guard_report()
+        seconds += window
+        for place in GUARDS:
+            saturated[place] += guards["saturated"][place]
+        if main:
+            record = {"event": "train", "step": step, "total_steps": total, "rows_seen": rows_seen,
+                      "learning_rate_factor": learning_rate_factor(step - 1, total, config.warmup_fraction),
+                      "mean_objective": objective / max(counted, 1.0),
+                      "seconds_per_row": window / (since * config.rows_per_step),
+                      "train_hours": seconds / 3600, "skipped_steps": trainer.skipped, "guards": guards}
+            record["hours_left_in_pass"] = record["seconds_per_row"] * (total - step) * config.rows_per_step / 3600
+            if trainer.cuda:
+                record["peak_cuda_allocated_bytes"] = torch.cuda.max_memory_allocated(trainer.device)
+            with (output / "log.jsonl").open("a") as handle:
+                handle.write(json.dumps(record) + "\n")
+            print(json.dumps(record), flush=True)
+        objective, counted, since, window = 0.0, 0, 0, 0.0
+
     while step < last:
         if deadline is not None and (step - first) % CHECK_EVERY == 0 and trainer.reduce(
                 [float(time.time() >= deadline)], "max")[0] > 0:
@@ -554,27 +673,14 @@ def train(official: pd.DataFrame, selected: pd.DataFrame, manifest: dict, model_
         window += time.perf_counter() - tick
         objective, counted, since, step = objective + value, counted + count, since + 1, step + 1
         rows_seen += config.rows_per_step
-        if step % log_every == 0 or step == last:
-            objective, counted = trainer.reduce([objective, float(counted)])
-            seconds += window
-            if main:
-                record = {"event": "train", "step": step, "total_steps": total, "rows_seen": rows_seen,
-                          "learning_rate_factor": learning_rate_factor(step - 1, total, config.warmup_fraction),
-                          "mean_objective": objective / max(counted, 1.0),
-                          "seconds_per_row": window / (since * config.rows_per_step),
-                          "train_hours": seconds / 3600, "skipped_steps": trainer.skipped}
-                record["hours_left_in_pass"] = record["seconds_per_row"] * (total - step) * config.rows_per_step / 3600
-                if trainer.cuda:
-                    record["peak_cuda_allocated_bytes"] = torch.cuda.max_memory_allocated(trainer.device)
-                with (output / "log.jsonl").open("a") as handle:
-                    handle.write(json.dumps(record) + "\n")
-                print(json.dumps(record), flush=True)
-            objective, counted, since, window = 0.0, 0, 0, 0.0
+        scoring = bool(eval_every) and step % eval_every == 0 and step < last
+        if step % log_every == 0 or scoring:
+            log()
         if checkpoint_every and step % checkpoint_every == 0:
             checkpoint(step)
-        if eval_every and step % eval_every == 0 and step < last:
+        if scoring:
             evaluate(step)
-    seconds += window
+    log()
     checkpoint(step)
     evaluate(step)
     trainer.close()
@@ -582,6 +688,7 @@ def train(official: pd.DataFrame, selected: pd.DataFrame, manifest: dict, model_
         return None
     status = {"status": "complete" if step == total else "partial", "stopped_by_deadline": stopped,
               **{key: value for key, value in progress_record(step).items() if key != "identity"},
+              "saturated_elements": saturated,
               "official": {key: evaluations[-1][key] for key in ("balanced_accuracy", "accuracy", "log_loss")},
               "checkpoint": f"checkpoint-{step:06d}", "selection": {key: manifest[key] for key in (
                   "pool_rows", "selected_rows", "excluded_rows", "kb_proxy_rows", "kb_proxy_after_ruling_rows")},
@@ -706,6 +813,8 @@ def main(argv: list[str] | None = None) -> int:
     trainer.add_argument("--checkpoint-every", type=int, default=0)
     trainer.add_argument("--eval-every", type=int, default=0)
     trainer.add_argument("--eval-rows", type=int, help="Score only the first N official passages (smoke runs)")
+    trainer.add_argument("--changed", nargs="*", default=[],
+                         help="Configuration fields that deliberately differ from the resumed checkpoint")
     commands.choices["benchmark"].add_argument("--setting", type=_setting, nargs="+", required=True)
     args = parser.parse_args(argv)
     official = read_train(args.train)
@@ -729,9 +838,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.eval_rows:
         official = official.head(args.eval_rows)
-    train(official, selected, manifest, args.model_path, args.output_dir, config, device=args.device,
-          deadline=args.deadline_epoch, max_steps=args.max_steps, resume=args.resume,
-          checkpoint_every=args.checkpoint_every, eval_every=args.eval_every)
+    try:
+        train(official, selected, manifest, args.model_path, args.output_dir, config, device=args.device,
+              deadline=args.deadline_epoch, max_steps=args.max_steps, resume=args.resume,
+              checkpoint_every=args.checkpoint_every, eval_every=args.eval_every, changed=tuple(args.changed))
+    except NonFiniteTraining as exc:
+        print(json.dumps({"event": "non_finite", "message": str(exc)}), flush=True)
+        return NON_FINITE_EXIT
     return 0
 
 

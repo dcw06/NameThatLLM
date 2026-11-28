@@ -27,7 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MODEL_KERNEL = "daichongwei06/name-that-llm-qwen-model-input/1"
 DEPENDENCY_KERNEL = "daichongwei06/name-that-llm-neural-wheels/1"
 # Kaggle stops a notebook at 12 hours. Training stops here; scoring and saving follow.
-TRAIN_HOURS = 11.25
+TRAIN_HOURS = 11.4
 
 
 POOL = '''\
@@ -132,13 +132,16 @@ while True:
         arguments.append("--no-gradient-checkpointing")
     if resume:
         arguments += ["--resume", resume]
+    if CHANGED:
+        arguments += ["--changed", *CHANGED]
     codes = supervise(launch(arguments, OUTPUT, f"attempt{attempt}", PROCESSES), OUTPUT, f"attempt{attempt}")
     # A written status means the stretch finished, whatever a process returned while exiting.
     if STATUS.is_file():
         break
     print(f"Attempt {attempt} failed with exit codes {codes}")
     attempt += 1
-    if attempt > MAX_RESTARTS or time.time() >= DEADLINE:
+    # Exit code 3 is the non-finite stop: the same checkpoint would fail the same way again.
+    if 3 in codes or attempt > MAX_RESTARTS or time.time() >= DEADLINE:
         break
 if STATUS.is_file():
     print(STATUS.read_text())
@@ -229,13 +232,15 @@ def build(username: str, output_dir: str | Path, mode: str, slug: str, title: st
           selection_dir: str | Path = ROOT / "artifacts" / "pool-pretrain", micro_batch: int = 16,
           step_batches: int = 2, gradient_checkpointing: bool = True, checkpoint_every: int = 250,
           eval_every: int = 1700, train_hours: float = TRAIN_HOURS, resume_kernel: str | None = None,
-          benchmark_groups: list[list[str]] | None = None) -> dict:
+          benchmark_groups: list[list[str]] | None = None, changed: tuple[str, ...] = ()) -> dict:
     if mode not in {"probe", "train"}:
         raise ValueError("Use mode probe or train")
     if not 0 < train_hours <= TRAIN_HOURS:
         raise ValueError(f"Training must stop within {TRAIN_HOURS} hours: Kaggle stops a notebook at 12")
     if resume_kernel is not None and mode != "train":
         raise ValueError("Only a training notebook resumes an earlier session")
+    if changed and resume_kernel is None:
+        raise ValueError("Configuration changes are declared only when resuming an earlier session")
     helper = runpy.run_path(str(ROOT / "scripts" / "prepare_blend_submission.py"))
     exporter = runpy.run_path(str(ROOT / "scripts" / "build_kaggle_notebooks.py"))
     sources = exporter["package_sources"]()
@@ -256,7 +261,7 @@ def build(username: str, output_dir: str | Path, mode: str, slug: str, title: st
                 "GRADIENT_CHECKPOINTING": gradient_checkpointing}
     if mode == "train":
         settings.update(CHECKPOINT_EVERY=checkpoint_every, EVAL_EVERY=eval_every, TRAIN_HOURS=train_hours,
-                        MAX_RESTARTS=2, RESUME_KERNEL=resume_kernel)
+                        MAX_RESTARTS=2, RESUME_KERNEL=resume_kernel, CHANGED=list(changed))
     else:
         settings["BENCHMARK_GROUPS"] = ([["16:on", "32:on"], ["8:on", "16:off", "8:off"]]
                                         if benchmark_groups is None else benchmark_groups)
@@ -311,6 +316,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--train-hours", type=float, default=TRAIN_HOURS)
     parser.add_argument("--resume-kernel", help="owner/slug/version of the earlier session's notebook")
     parser.add_argument("--skip-benchmark", action="store_true", help="Probe: only the short training")
+    parser.add_argument("--changed", nargs="*", default=[],
+                        help="Configuration fields that deliberately differ from the resumed checkpoint")
     args = parser.parse_args(argv)
     try:
         result = build(args.username, args.output_dir, args.mode, args.slug, args.title,
@@ -318,7 +325,7 @@ def main(argv: list[str] | None = None) -> int:
                        step_batches=args.step_batches, gradient_checkpointing=not args.no_gradient_checkpointing,
                        checkpoint_every=args.checkpoint_every, eval_every=args.eval_every,
                        train_hours=args.train_hours, resume_kernel=args.resume_kernel,
-                       benchmark_groups=[] if args.skip_benchmark else None)
+                       benchmark_groups=[] if args.skip_benchmark else None, changed=tuple(args.changed))
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
     print(json.dumps(result, indent=2))

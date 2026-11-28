@@ -170,6 +170,8 @@ Flash. Version 2 of that dataset withdrew 1,120 rows built with Kaggle Benchmark
 [Pool pretraining](docs/pool-pretrain.md) of the Qwen3-8B-Base adapters is running: one
 class-weighted pass over 218,186 passages of the public Open Pool (version 17), bounded by
 Kaggle's session limit and resumable. A probe on two T4s measured 370–400 tokens per second per
-GPU, which puts the pass at about 22 GPU-hours. No result yet.
+GPU, which puts the pass at about 22 GPU-hours. The first session stopped at step 983 of 6,819
+with non-finite gradients (float16 overflow in the forward pass is the reading). The second
+continues from its step-750 checkpoint with guards that keep hidden states finite. No result yet.
 The written final deadline is January 13, 2027, while live metadata previously showed
 January 14; plan for the earlier date until the host resolves the discrepancy.
