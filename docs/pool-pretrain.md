@@ -365,8 +365,8 @@ depend on the split), mix 0.5942 with `v` = ¾ in four folds and ½ in one.
 - **The pool-only score can read high.** It is held out by construction, but the pool was
   filtered with label-level typography of the official passages (see the audit). Public
   reports of the same kind of model put the leaderboard a few points below such a score.
-- **Stage 2 is not run:** two epochs on the official passages, with prompt-grouped
-  validation, starting from `checkpoint-006380`.
+- **Stage 2** (two epochs on the official passages, starting from `checkpoint-006380`) is
+  documented in [pool-adapt.md](pool-adapt.md).
 
 ## Submission notebook (November 28, 2026)
 

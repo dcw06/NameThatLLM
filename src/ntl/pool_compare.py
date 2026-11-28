@@ -24,37 +24,43 @@ from .selection import first_best
 MIX_WEIGHTS = (0.0, 0.25, 0.5, 0.75, 1.0)
 
 
+def cross_fitted_mix(truth: np.ndarray, incumbent: np.ndarray, newcomer: np.ndarray,
+                     folds: np.ndarray) -> tuple[np.ndarray, list[float]]:
+    """`(1 - v) * incumbent + v * newcomer`, with each fold's v chosen on the other folds'
+    passages only; ties keep the smaller v. Returns the mix and the weight of each fold."""
+    mixed, weights = np.empty_like(incumbent), []
+    for fold in sorted(set(folds)):
+        rest = folds != fold
+        weight = first_best(MIX_WEIGHTS, lambda v: float(balanced_accuracy_score(
+            truth[rest], ((1 - v) * incumbent + v * newcomer)[rest].argmax(axis=1))))
+        mixed[~rest] = (1 - weight) * incumbent[~rest] + weight * newcomer[~rest]
+        weights.append(weight)
+    return mixed, weights
+
+
+def system_report(truth: np.ndarray, probabilities: np.ndarray, folds: np.ndarray) -> dict:
+    """Balanced accuracy overall and by fold, and recall and predicted count by class."""
+    predictions, labels = probabilities.argmax(axis=1), np.arange(len(LABELS))
+    return {"balanced_accuracy": float(balanced_accuracy_score(truth, predictions)),
+            "by_fold": [float(balanced_accuracy_score(truth[folds == fold], predictions[folds == fold]))
+                        for fold in sorted(set(folds))],
+            "recall": dict(zip(LABELS, map(float, recall_score(truth, predictions, labels=labels, average=None,
+                                                                zero_division=0)))),
+            "predicted": {LABELS[index]: int((predictions == index).sum()) for index in labels}}
+
+
 def compare(official: pd.DataFrame, pool_only: np.ndarray, incumbent: np.ndarray, folds: np.ndarray, *,
             samples: int = 10000, seed: int = 2026) -> dict:
     """The pool-only scores against the incumbent's out-of-fold scores, and a mix of the two.
 
     The pool-only model never saw an official passage, so its scores need no folds. The mix
-    `(1 - v) * incumbent + v * pool-only` takes v, for each fold, from the other four folds'
-    passages only; ties keep the smaller v.
+    takes its weight, for each fold, from the other four folds' passages only.
     """
     truth, prompts = targets_of(official), official["prompt_id"].to_numpy()
-
-    def score(probabilities: np.ndarray, rows) -> float:
-        return float(balanced_accuracy_score(truth[rows], probabilities[rows].argmax(axis=1)))
-
-    mixed, weights = np.empty_like(incumbent), []
-    for fold in sorted(set(folds)):
-        rest = folds != fold
-        weight = first_best(MIX_WEIGHTS, lambda v: score((1 - v) * incumbent + v * pool_only, rest))
-        mixed[~rest] = (1 - weight) * incumbent[~rest] + weight * pool_only[~rest]
-        weights.append(weight)
+    mixed, weights = cross_fitted_mix(truth, incumbent, pool_only, folds)
     systems = {"incumbent": incumbent, "pool_only": pool_only, "mix": mixed}
-    everything = np.ones(len(truth), dtype=bool)
-    labels = np.arange(len(LABELS))
-    report = {"rows": len(truth), "mix_weight_by_fold": weights, "systems": {}, "comparisons": {}}
-    for name, probabilities in systems.items():
-        predictions = probabilities.argmax(axis=1)
-        report["systems"][name] = {
-            "balanced_accuracy": score(probabilities, everything),
-            "by_fold": [score(probabilities, folds == fold) for fold in sorted(set(folds))],
-            "recall": dict(zip(LABELS, map(float, recall_score(truth, predictions, labels=labels, average=None,
-                                                                zero_division=0)))),
-            "predicted": {LABELS[index]: int((predictions == index).sum()) for index in labels}}
+    report = {"rows": len(truth), "mix_weight_by_fold": weights, "comparisons": {},
+              "systems": {name: system_report(truth, probabilities, folds) for name, probabilities in systems.items()}}
     for first, second in (("incumbent", "pool_only"), ("incumbent", "mix"), ("pool_only", "mix")):
         report["comparisons"][f"{second}_minus_{first}"] = ensemble.prompt_bootstrap(
             truth, systems[first].argmax(axis=1), systems[second].argmax(axis=1), prompts, samples, seed)

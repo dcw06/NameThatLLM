@@ -92,6 +92,11 @@ class PretrainConfig:
         return self.micro_batch * self.step_batches
 
 
+def config_from(saved: dict) -> PretrainConfig:
+    """The configuration a checkpoint recorded: JSON holds its tuples as lists."""
+    return PretrainConfig(**{key: tuple(value) if isinstance(value, list) else value for key, value in saved.items()})
+
+
 GUARDS = ("block_output", "after_attention", "mlp_product")
 
 
@@ -311,14 +316,24 @@ class Trainer:
         named = [(name, value) for name, value in self.module.named_parameters() if value.requires_grad]
         self.names = [name for name, _ in named]
         self.parameters = [value for _, value in named]
+        self.base_rates = [config.adapter_learning_rate, config.head_learning_rate]
+        self._new_optimizer()
+
+    def _new_optimizer(self) -> None:
+        """An optimizer and a gradient scaler with no history."""
+        config, named = self.config, list(zip(self.names, self.parameters))
         head = [value for name, value in named if not name.startswith("backbone.")]
         adapters = [value for name, value in named if name.startswith("backbone.")]
-        self.base_rates = [config.adapter_learning_rate, config.head_learning_rate]
-        self.optimizer = torch.optim.AdamW([
+        self.optimizer = self.torch.optim.AdamW([
             {"params": adapters, "lr": config.adapter_learning_rate, "weight_decay": config.weight_decay},
             {"params": head, "lr": config.head_learning_rate, "weight_decay": 0.0}])
-        self.scaler = torch.amp.GradScaler("cuda", enabled=self.cuda)
+        self.scaler = self.torch.amp.GradScaler("cuda", enabled=self.cuda)
         self.skipped, self.calls = 0, 0
+
+    def restart(self, state: dict) -> None:
+        """Begin another fit on this backbone: the given adapters and head, a new optimizer."""
+        self.load_state(state)
+        self._new_optimizer()
 
     def _install_guards(self) -> None:
         """Keep every block's hidden states finite and within `clamp_hidden`.

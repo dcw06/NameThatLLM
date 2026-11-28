@@ -35,6 +35,8 @@ top four layers on the Claude and GLM passages and mixes it into the Claude–GL
 Pool before any official passage is seen: stage 1 of a two-stage adaptation. It scores 0.5942
 on the official passages, and 0.6183 mixed with the incumbent. That mix is the submitted
 system: **0.573** on the public leaderboard.
+[Stage 2](docs/pool-adapt.md) adapts those adapters to the official passages for two epochs,
+validated with prompts and with whole subject areas held out.
 
 ## Local setup
 
@@ -183,6 +185,7 @@ classes and lose 8 points on GLM 5.3. With subject areas held out instead of pro
 mix ran on Kaggle in 38 minutes; rescoring 4,000 official passages there agrees with the
 recorded predictions on 99.9% of rows. Submitted (59071493), it scored **0.573** public
 balanced accuracy, +14.4 points over the incumbent's 0.429 and 2.8 to 4.5 points below the
-offline estimates. Stage 2 (adaptation to the official passages) is not run.
+offline estimates. [Stage 2](docs/pool-adapt.md) (adaptation to the official passages) was
+launched on November 28, 2026; its results are not in yet.
 The written final deadline is January 13, 2027, while live metadata previously showed
 January 14; plan for the earlier date until the host resolves the discrepancy.

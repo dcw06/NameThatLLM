@@ -34,7 +34,7 @@ from .data import (
     write_submission,
 )
 from .pool_compare import MIX_WEIGHTS
-from .pool_pretrain import PretrainConfig, Trainer, _json, sha256_file, targets_of
+from .pool_pretrain import Trainer, _json, config_from, sha256_file, targets_of
 from .selection import first_best
 
 RECIPE_KIND = "pool-mix-recipe"
@@ -89,10 +89,6 @@ def _checked_recipe(recipe: dict) -> dict:
     return recipe
 
 
-def _config(saved: dict) -> PretrainConfig:
-    return PretrainConfig(**{key: tuple(value) if isinstance(value, list) else value for key, value in saved.items()})
-
-
 def score(texts: list[str], model_path: str | Path, checkpoint_dir: str | Path, recipe: dict,
           scratch: str | Path, device: str = "cuda:0") -> tuple[np.ndarray, dict]:
     """Pool-only class probabilities for every text, from the checkpoint the recipe pins."""
@@ -101,7 +97,7 @@ def score(texts: list[str], model_path: str | Path, checkpoint_dir: str | Path, 
     if sha256_file(weights) != saved["model_sha256"]:
         raise ValueError("The checkpoint is not the one the recipe was frozen for")
     started = time.perf_counter()
-    trainer = Trainer(model_path, _config(saved["config"]), device)
+    trainer = Trainer(model_path, config_from(saved["config"]), device)
     if trainer.manifest.get("revision") != saved["model_revision"]:
         raise ValueError("The checkpoint was trained on another backbone snapshot")
     payload = trainer.torch.load(weights, map_location="cpu", weights_only=True)
