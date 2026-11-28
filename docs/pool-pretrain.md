@@ -229,7 +229,7 @@ unchanged: a local test checks that scores are identical with and without the gu
 
 **What the guards record,** in every log line and every scoring: per place, the largest
 magnitude, the number of bounded elements and of NaNs, and the first block that needed
-bounding. This is what will show where the overflow is and how often it happens.
+bounding. This is what shows where the overflow is and how often it happens.
 
 **The guards apply in scoring too,** so any later use of these adapters on a T4 must keep them.
 
@@ -253,4 +253,119 @@ PYTHONPATH=src .venv/bin/python scripts/prepare_pool_pretrain.py --username daic
 kaggle kernels push -p artifacts/pool_pretrain_b       # private; session 2
 ```
 
-Results are added here when the session ends.
+## Result: session 2 (November 28, 2026)
+
+**The pass reached step 6,380 of 6,819 (93.6%) when the time limit stopped it.** The notebook
+ran 11.5 hours in one attempt, with no restart. 204,160 passages were trained on in the two
+sessions together; about 14,000 remain. Four steps were skipped in all, two of them in session 2.
+Training took 0.22 s per passage with both GPUs (median), and peak memory was 7.8 GiB.
+
+**The remaining 439 steps would change little:** the learning rate at the stop was 1.1% of
+its peak and falls to zero. They were not run.
+
+**Official passages, none of them trained on** (all 2,699, scored at each point):
+
+| Step | Share of the pass | Pool passages seen | Balanced accuracy | Log loss |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,705 | 25% | 54,560 | 0.4432 | 1.650 |
+| 3,410 | 50% | 109,120 | 0.5460 | 1.249 |
+| 5,115 | 75% | 163,680 | 0.5746 | 1.126 |
+| 6,380 | 93.6% | 204,160 | **0.5942** | 1.088 |
+
+The curve does not separate the amount of pool text from the learning-rate schedule, which
+decays over the same steps.
+
+### Against the incumbent
+
+```sh
+PYTHONPATH=src .venv/bin/python -m ntl.pool_compare --train data/raw/train.csv \
+  --scores artifacts/pool-pretrain/session-b/pool_pretrain/official-step006380.parquet \
+  --reference artifacts/styledistance-adapt/reference-prompts.json --plan artifacts/lora/plan.csv \
+  --output-dir artifacts/pool-pretrain/compare
+```
+
+Paired prompt bootstrap, 150 prompts, 10,000 resamples, seed 2026:
+
+| System | Grouped balanced accuracy | Change from incumbent | 95% interval | Gained / lost |
+| --- | ---: | ---: | --- | --- |
+| Incumbent (out-of-fold) | 0.4701 | — | — | — |
+| Pool-only adapters | 0.5942 | **+12.41** | [+10.14, +14.67] | 645 / 310 |
+| Mix: ½ incumbent + ½ pool-only | **0.6183** | **+14.82** | [+12.89, +16.78] | 584 / 184 |
+
+The mix is +2.40 points over the pool-only adapters (95% interval [+1.33, +3.47]).
+
+| Fold | 0 | 1 | 2 | 3 | 4 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Incumbent | .498 | .450 | .498 | .439 | .465 |
+| Pool-only | .594 | .606 | .602 | .586 | .583 |
+| Mix | .617 | .611 | .630 | .606 | .628 |
+
+**How the mix weight is chosen.** `(1 − v) · incumbent + v · pool-only`, with `v` from
+{0, ¼, ½, ¾, 1}. Each fold takes `v` from the other four folds' out-of-fold scores; every fold
+chose ½. This is a simpler procedure than the earlier documents', which refit the incumbent
+inside inner folds. The fold being scored still never chooses its own weight.
+
+**Recall by class:**
+
+| Class | Incumbent | Pool-only | Mix |
+| --- | ---: | ---: | ---: |
+| GPT-5.5 | 46.0% | 51.3% | 56.7% |
+| GPT-5.6 Luna | 36.7% | 52.7% | 55.3% |
+| GPT-5.6 Sol | 31.3% | 49.3% | 50.7% |
+| GPT-5.6 Terra | 34.7% | 66.7% | 68.7% |
+| GPT-6 Astra | 68.7% | 80.0% | 84.0% |
+| Gemini 3.1 Pro | 80.0% | 77.3% | 82.0% |
+| Gemini 3.6 Flash | 49.3% | 69.3% | 68.7% |
+| Gemini 3.7 Flash | 45.3% | 51.3% | 55.3% |
+| Gemini 3.8 Flash | 47.3% | 62.7% | 65.3% |
+| Claude Fable 5 | 20.1% | 36.9% | 29.5% |
+| Claude Opus 4.6 | 65.3% | 78.0% | 81.3% |
+| Claude Opus 4.8 | 39.3% | 66.0% | 66.7% |
+| Claude Opus 5 | 76.7% | 79.3% | 83.3% |
+| Claude Sonnet 5 | 51.3% | 66.7% | 69.3% |
+| Qwen3.8 Max | 51.3% | 80.0% | 80.7% |
+| GLM 5.3 | 26.7% | 18.7% | 26.7% |
+| GLM 5.3 Flash | 32.0% | 31.3% | 35.3% |
+| Kimi K3 | 44.0% | 52.0% | 53.3% |
+
+- **The pool-only adapters gain in 15 of the 18 classes.** They lose on GLM 5.3 (−8.0 points),
+  Gemini 3.1 Pro (−2.7) and GLM 5.3 Flash (−0.7).
+- **The three weakest classes are still Claude Fable 5 and the two GLMs.** Fable rises from
+  20.1% to 36.9% with the adapters alone, and the mix gives part of that back (29.5%).
+- **The adapters predict Kimi K3 too often** (221 passages against 150 true ones) and GLM 5.3
+  too rarely (101).
+
+**Eight-topic split** (the incumbent refit with whole subject areas held out; point values
+only, the topic bootstrap was not run): incumbent 0.4230, pool-only 0.5942 (it does not
+depend on the split), mix 0.5942 with `v` = ¾ in four folds and ½ in one.
+
+### What the guards recorded
+
+| Scoring at step | Elements held at the limit: block output | After attention | MLP product | NaN | First block |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,705 | 39,674 | 37,301 | 0 | 0 | 7th |
+| 3,410 | 45,072 | 42,548 | 0 | 0 | 7th |
+| 5,115 | 45,940 | 43,385 | 0 | 0 | 7th |
+| 6,380 | 45,534 | 42,991 | 0 | 0 | 7th |
+
+- **The overflow is in the residual stream, from the 7th block on.** At the last scoring about
+  33 elements per passage sat at the limit, counted over both places and all blocks. The
+  product inside the MLP peaked near 33,600 and was never bounded. No NaN occurred.
+- **This is what stopped session 1.** Without the guards these elements exceed float16's
+  largest value. With them, session 2 trained 5,630 steps and skipped two.
+- **The counters stayed empty during training.** They were filled only on passes without
+  gradients, and with this form of gradient checkpointing training has none. The clamps
+  themselves acted on every pass. The counters now record each step's forward pass; a test
+  checks it. The table above comes from the scorings, where they worked.
+
+### Reading
+
+- **Both candidates pass the promotion rule on the prompt folds** (at least +0.5 points, with
+  an interval above zero), by a wide margin.
+- **The pool-only score can read high.** It is held out by construction, but the pool was
+  filtered with label-level typography of the official passages (see the audit). Public
+  reports of the same kind of model put the leaderboard a few points below such a score.
+- **Nothing is submitted yet.** No notebook loads these adapters for scoring. One must keep
+  the guards, and needs about 0.13 s per passage on a T4.
+- **Stage 2 is not run:** two epochs on the official passages, with prompt-grouped
+  validation, starting from `checkpoint-006380`.

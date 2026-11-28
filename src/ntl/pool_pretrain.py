@@ -327,18 +327,21 @@ class Trainer:
         the MLP, the sum after attention as the second norm reads it, and the block's output.
         The norms compute in float32, so a bounded input always gives a finite output. A
         bounded element passes no gradient. The head bounds the states it reads in the same
-        way, because `transformers` records each block's output before these guards act. The counters record, per place, the largest
-        magnitude seen, the elements that were bounded and the NaNs, and the first block that
-        needed it. They are filled on passes without gradients (scoring, and the first pass of
-        gradient checkpointing), which see the same values as the passes with gradients.
+        way, because `transformers` records each block's output before these guards act.
+
+        The counters record, per place, the largest magnitude seen, the elements that were
+        bounded and the NaNs, and the first block that needed it. They are filled on every
+        forward pass. `train_step` switches them off while gradient checkpointing recomputes
+        the same values during the backward pass.
         """
         torch, limit = self.torch, self.config.clamp_hidden
         self.guard_stats = torch.zeros((len(GUARDS), 3), dtype=torch.float64, device=self.device)
         self.guard_first = torch.full((), float("inf"), dtype=torch.float64, device=self.device)
+        self.recording = True
 
         def bounded(tensor, place: int, block: int):
             result = _bounded(torch, tensor, limit)
-            if not torch.is_grad_enabled() or not self.config.gradient_checkpointing:
+            if self.recording:
                 with torch.no_grad():
                     magnitude = result.abs()
                     saturated, nans = (magnitude >= limit).sum(), (tensor != tensor).sum()
@@ -441,7 +444,9 @@ class Trainer:
             losses = torch.nn.functional.cross_entropy(
                 logits.float(), torch.as_tensor(targets[rows], device=self.device), reduction="none")
             weighted = (losses * torch.as_tensor(weights[rows], dtype=torch.float32, device=self.device)).sum()
+            self.recording = False
             self.scaler.scale(weighted * (self.world / step_rows.size)).backward()
+            self.recording = True
             value = float(weighted.detach())
             if math.isfinite(value):
                 total, count = total + value, count + len(rows)

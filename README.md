@@ -32,7 +32,8 @@ The [Gemini pair specialist](docs/gemini-pair.md) tests whether training on Gemi
 The [adapted StyleDistance experiment](docs/styledistance-adapt.md) fine-tunes StyleDistance's
 top four layers on the Claude and GLM passages and mixes it into the Claude–GLM specialist.
 [Pool pretraining](docs/pool-pretrain.md) trains the Qwen3-8B-Base adapters on the public Open
-Pool before any official passage is seen: stage 1 of a two-stage adaptation.
+Pool before any official passage is seen: stage 1 of a two-stage adaptation. It scores 0.5942
+on the official passages, and 0.6183 mixed with the incumbent.
 
 ## Local setup
 
@@ -167,11 +168,15 @@ On [Qwen + StyleDistance features](docs/glm-pair-qwen.md) the same matched passa
 classifier from 56.7% to 54.0% (95% interval for the change [−7.7, +2.3]), again tilting it toward
 Flash. Version 2 of that dataset withdrew 1,120 rows built with Kaggle Benchmarks quota; only version
 2 is used from now on (see [external-data.md](docs/external-data.md)).
-[Pool pretraining](docs/pool-pretrain.md) of the Qwen3-8B-Base adapters is running: one
-class-weighted pass over 218,186 passages of the public Open Pool (version 17), bounded by
-Kaggle's session limit and resumable. A probe on two T4s measured 370–400 tokens per second per
-GPU, which puts the pass at about 22 GPU-hours. The first session stopped at step 983 of 6,819
-with non-finite gradients (float16 overflow in the forward pass is the reading). The second
-continues from its step-750 checkpoint with guards that keep hidden states finite. No result yet.
+[Pool pretraining](docs/pool-pretrain.md) of the Qwen3-8B-Base adapters: one class-weighted pass
+over 218,186 passages of the public Open Pool (version 17), with no official passage in training.
+The pass reached 93.6% in two Kaggle sessions (about 12.4 hours of training on two T4s). The
+first session stopped at step 983 of 6,819 on float16 overflow in the residual stream; guards
+that hold hidden states within 64,000 let the second continue from its step-750 checkpoint.
+On all 2,699 official passages the pool-only adapters reach **0.5942** balanced accuracy, +12.41
+points over the incumbent's 0.4701 (95% interval [+10.14, +14.67]). An equal mix with the
+incumbent reaches **0.6183** (+14.82 points, [+12.89, +16.78]). The adapters gain in 15 of 18
+classes and lose 8 points on GLM 5.3. Nothing is submitted yet: no notebook loads the adapters
+for scoring, and stage 2 (adaptation to the official passages) is not run.
 The written final deadline is January 13, 2027, while live metadata previously showed
 January 14; plan for the earlier date until the host resolves the discrepancy.

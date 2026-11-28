@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from ntl import neural, pool_pretrain
+from ntl import neural, pool_compare, pool_pretrain
 from ntl.constants import LABELS
 from ntl.smoke import synthetic_frames
 
@@ -176,6 +176,8 @@ def test_a_pass_learns_scores_every_official_row_and_resumes_exactly(tiny, tmp_p
     records = [json.loads(line) for line in (tmp_path / "straight" / "log.jsonl").read_text().splitlines()]
     assert [record["step"] for record in records] == [9, 18, 20, 27]
     assert all(set(record["guards"]) == {"peak", "saturated", "nan", "first_block"} for record in records)
+    # The counters are filled during training, not only while scoring.
+    assert all(record["guards"]["peak"]["block_output"] > 0 for record in records)
     assert status["saturated_elements"] == dict.fromkeys(pool_pretrain.GUARDS, 0) and "guards" in evaluations[0]
 
     partial = run(tiny, tmp_path / "resumed", max_steps=10, checkpoint_every=4, eval_every=9)
@@ -308,6 +310,28 @@ def test_two_processes_follow_the_single_process_path(tiny, tmp_path):
     first = pd.read_parquet(tmp_path / "one" / "official-step000006.parquet").drop(columns="id").to_numpy()
     second = pd.read_parquet(tmp_path / "two" / "official-step000006.parquet").drop(columns="id").to_numpy()
     assert np.allclose(first, second, atol=1e-4)
+
+
+def test_comparison_takes_each_folds_mix_weight_from_the_other_folds():
+    official, _ = synthetic_frames(n_prompts=10)
+    truth = pool_pretrain.targets_of(official)
+    folds = official["prompt_id"].str[-1].astype(int).to_numpy() % 5
+    weak = np.random.default_rng(0).dirichlet(np.ones(len(LABELS)), size=len(official))
+    strong = 0.2 * weak + 0.8 * np.eye(len(LABELS))[truth]
+    # Wrong on fold 0 only, and confidently so: every other fold still sees it as the better system.
+    strong[folds == 0] = np.eye(len(LABELS))[(truth[folds == 0] + 1) % len(LABELS)]
+    report = pool_compare.compare(official, strong, weak, folds, samples=200)
+    # Fold 0's weight comes from folds 1-4, where the newcomer is right: it is trusted, and fails.
+    assert report["mix_weight_by_fold"][0] >= 0.5 and report["systems"]["mix"]["by_fold"][0] == 0.0
+    assert all(weight in pool_compare.MIX_WEIGHTS for weight in report["mix_weight_by_fold"])
+    assert report["systems"]["pool_only"]["balanced_accuracy"] == pytest.approx(0.8)
+    assert set(report["comparisons"]) == {"pool_only_minus_incumbent", "mix_minus_incumbent", "mix_minus_pool_only"}
+    assert report["comparisons"]["pool_only_minus_incumbent"]["balanced_accuracy_delta"] > 0.5
+    # A worse newcomer gets weight zero everywhere, and the mix is the incumbent exactly.
+    perfect = np.eye(len(LABELS))[truth]
+    same = pool_compare.compare(official, weak, perfect, folds, samples=200)
+    assert set(same["mix_weight_by_fold"]) == {0.0}
+    assert same["comparisons"]["mix_minus_incumbent"]["balanced_accuracy_delta"] == 0.0
 
 
 def test_benchmark_records_speed_for_each_setting(tiny, tmp_path):
