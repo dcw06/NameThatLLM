@@ -10,6 +10,10 @@ the submitted system by +2.8 points on the eight-topic split, but by only +0.4 o
 folds, where the interval includes zero. The [decision rule](#decision-rule) asked for both,
 so it is not met. See [Results](#results-november-28-2026).
 
+**Submitted anyway, on the owner's decision: 0.616 public** (59086151), +4.3 points over the
+0.573 of the previous submission. See
+[Submission result](#submission-result-59086151-november-29-2026-utc).
+
 **Why.** Stage 1 never trained on an official passage. The official passages enter the
 submitted system only through the incumbent's half of the mix. The public two-stage recipe
 this follows reports 0.483 prompt-grouped CV after its stage 1 and 0.569 after its stage 2
@@ -297,8 +301,9 @@ submission check ran for real from the embedded source.
 ### Built from the run (November 28, 2026)
 
 **Prepared on request, not under the rule.** The [decision rule](#decision) is not met, so
-this notebook is not the replacement the rule would name. It exists so that submitting the
-candidate is one command if the owner decides to. It has not been submitted.
+this notebook is not the replacement the rule would name. It was built so that submitting
+the candidate would be one command if the owner decided to. The owner did; see the result
+below.
 
 ```sh
 PYTHONPATH=src .venv/bin/python -m ntl.pool_submit freeze --train data/raw/train.csv \
@@ -372,10 +377,40 @@ and differs from the incumbent's.
 those passages: the mix differs from the incumbent on 259 of 4,000 rows and from the
 adapters on 294.
 
-**To submit** (not run; the choice is the owner's):
+### Submission result (59086151, November 29, 2026 UTC)
+
+Version 1 was submitted once, on the owner's decision and outside the decision rule:
 
 ```sh
 .venv/bin/kaggle competitions submit name-that-llm \
   -k daichongwei06/name-that-llm-pool-adapt-submission -v 1 -f submission.parquet \
   -m "Incumbent 1/4 + Qwen adapters 3/4 (Open Pool pretraining, then 2 epochs on the official passages)"
 ```
+
+The offline columns are each system at its frozen weight, on all official rows:
+
+| System | Prompts held out | Subject areas held out | Public leaderboard |
+| --- | ---: | ---: | ---: |
+| Incumbent (57721458) | 0.4701 | 0.4230 | 0.429 |
+| ½ incumbent + ½ pool-only adapters (59071493) | 0.6183 | 0.6009 | 0.573 |
+| ¼ incumbent + ¾ stage-2 adapters (59086151) | 0.6264 | 0.6290 | **0.616** |
+| Change from 59071493, in points | +0.81 | +2.81 | **+4.3** |
+
+- **The public gain is larger than either split gave.** The eight-topic split was the closer
+  one (+2.8). The prompt folds gave +0.8 at the frozen weights and +0.4 with the weight
+  cross-fitted, which is the number the rule used.
+- **The rule's first condition would have kept this gain off the leaderboard.** The rule is
+  left as written above. It needs revisiting before the next decision: the prompt folds
+  understated a change that moved weight away from the incumbent.
+- **The public score is now close to both estimates:** 1.0 point below the prompt one and
+  1.3 below the eight-topic one. For the two earlier systems the prompt estimate was 4.1 and
+  4.5 points too high, and the eight-topic one 0.6 too low and 2.8 too high.
+- **A plausible reading, not tested:** the prompt folds overstate the incumbent. The two
+  systems that were all or half incumbent fell 4 points short of their prompt estimates;
+  this one is a quarter incumbent and fell 1 point short.
+- **One public score is a noisy measure.** A public study of this leaderboard found that
+  identical code varies by up to 0.012 between submissions.
+
+**Position.** On the public leaderboard downloaded on November 29, 2026 (06:04 UTC), 0.616
+is about 3,860th of 7,380 teams. The median team is at 0.631, 2,101 teams are at 0.70 or
+above, and the top score is 0.813.

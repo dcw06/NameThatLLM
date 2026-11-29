@@ -33,13 +33,14 @@ The [adapted StyleDistance experiment](docs/styledistance-adapt.md) fine-tunes S
 top four layers on the Claude and GLM passages and mixes it into the Claude–GLM specialist.
 [Pool pretraining](docs/pool-pretrain.md) trains the Qwen3-8B-Base adapters on the public Open
 Pool before any official passage is seen: stage 1 of a two-stage adaptation. It scores 0.5942
-on the official passages, and 0.6183 mixed with the incumbent. That mix is the submitted
-system: **0.573** on the public leaderboard.
+on the official passages, and 0.6183 mixed with the incumbent. That mix scored **0.573** on
+the public leaderboard.
 [Stage 2](docs/pool-adapt.md) adapts those adapters to the official passages for two epochs,
 validated with prompts and with whole subject areas held out. The adapters rise to 0.6220.
-Mixed with the incumbent they beat the submitted system by +2.8 points with subject areas
-held out, but by only +0.4 with prompts held out, so the rule for replacing the submitted
-system is not met.
+Mixed with the incumbent they beat the first mix by +2.8 points with subject areas held out,
+but by only +0.4 with prompts held out, so the rule for replacing it was not met. Submitted
+anyway on the owner's decision, the stage-2 mix is the current best system: **0.616** on the
+public leaderboard.
 
 ## Local setup
 
@@ -197,6 +198,8 @@ points with prompts held out ([−0.78, +1.63]) and +2.81 with subject areas hel
 ([+1.56, +4.11]). The rule fixed before the run asked for a clear gain on both, so the
 candidate does not replace the submitted system under it.
 Its [submission notebook](docs/pool-adapt.md#submission-notebook) was prepared anyway and ran
-on Kaggle in 43 minutes with both of its checks passing; it has not been submitted.
+on Kaggle in 43 minutes with both of its checks passing. Submitted on the owner's decision
+(59086151), it scored **0.616** public: +4.3 points over the previous submission, more than
+either offline split gave (+0.8 and +2.8 at the frozen weights).
 The written final deadline is January 13, 2027, while live metadata previously showed
 January 14; plan for the earlier date until the host resolves the discrepancy.
