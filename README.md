@@ -39,13 +39,13 @@ the public leaderboard.
 validated with prompts and with whole subject areas held out. The adapters rise to 0.6220.
 Mixed with the incumbent they beat the first mix by +2.8 points with subject areas held out,
 but by only +0.4 with prompts held out, so the rule for replacing it was not met. Submitted
-anyway on the owner's decision, the stage-2 mix is the current best system: **0.616** on the
-public leaderboard.
+anyway on the owner's decision, the stage-2 mix scored **0.616** on the public leaderboard.
 The [GLM likelihood probe](docs/glm-likelihood.md) adds public likelihood features under the
 open-weight GLM 5.3 models. Offline it lifts that system to 0.6635 (+3.7 points), mostly by
 telling GLM 5.3 from GLM 5.3 Flash. A private check run computed the features in a notebook
 of this project: the blend's labels from them are as accurate as from the public features.
-The submission notebook with this stage has run privately and has not been submitted.
+Submitted with this stage, the system is the current best: **0.645** on the public
+leaderboard, +2.9 points.
 
 ## Local setup
 
@@ -229,7 +229,12 @@ rehearsal scored 400 official passages under both models: the member's top label
 with the recorded one on 91% of them, above the 70% guard that replaced the check's limit.
 Two copies of one passage in the same run differ as much as a copy differs from the public
 table, so the instability of the GLM 5.3 features belongs to the computation. A scored
-rerun is estimated at 3.9 of the 9 hours allowed. The notebook has not been submitted;
-that is the owner's decision.
+rerun was estimated at 3.9 of the 9 hours allowed. Submitted on the owner's decision
+(59116106, November 29, 2026), it scored **0.645** public: +2.9 points over the 0.616
+system, about four fifths of the offline gain, and 1.8 to 2.0 points below the offline
+estimates. That is 3,485th of 7,441 teams; the median team is at 0.632. Offline, the
+system's remaining errors are spread over every family; the largest pair is Gemini 3.7
+Flash against 3.8 Flash (3.1 to 3.3 points). No next experiment is decided; the
+[write-up](docs/glm-likelihood.md#next-step) recommends a second pool-pretrained member.
 The written final deadline is January 13, 2027, while live metadata previously showed
 January 14; plan for the earlier date until the host resolves the discrepancy.

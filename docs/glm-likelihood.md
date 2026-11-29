@@ -1,17 +1,18 @@
 # Likelihood under the open-weight GLM 5.3 models
 
 **Question.** Does the likelihood of a passage under the real GLM 5.3 and GLM 5.3 Flash
-models, added to the current best system, recover its three weakest classes?
+models, added to the 0.616 system, recover its three weakest classes?
 
 **Answer.** It recovers the two GLMs and a little of Claude Fable 5. Offline the system
 rises from 0.6264 to 0.6635 with prompts held out and from 0.6290 to 0.6653 with subject
 areas held out: +3.7 and +3.6 points, both intervals above zero. Recall of GLM 5.3 goes
 from 33% to 74% and of GLM 5.3 Flash from 41% to 77%. The [decision rule](#decision-rule) is
-met. The gain exists only offline so far: the features were computed by other participants,
-and no notebook of this project has run the two models yet. See
-[Results](#results-november-28-2026).
+met. See [Results](#results-november-28-2026). Submitted on November 29, 2026 (59116106),
+the system with this stage scored **0.645** on the public leaderboard: +2.9 points over the
+0.616 system, about four fifths of the offline gain. It is the current best system. See
+[Submission result](#submission-result-59116106-november-29-2026-utc).
 
-**Why.** The current best system (¼ incumbent + ¾ [stage-2 adapters](pool-adapt.md), 0.616
+**Why.** The system this started from (¼ incumbent + ¾ [stage-2 adapters](pool-adapt.md), 0.616
 public) recalls about 33% of Claude Fable 5, 33% of GLM 5.3 and 41% of GLM 5.3 Flash. Every
 other class is at 50% or more. Both GLM models have open weights, so a passage can be scored
 by the model that may have written it. A public notebook does this and reports +1.5 public
@@ -19,7 +20,7 @@ points on a 0.70 stack, mostly from telling the two GLMs apart (participant-repo
 reproduced here).
 
 **References:**
-- the current best system: 0.6264 with prompts held out, 0.6290 with subject areas held
+- the 0.616 system: 0.6264 with prompts held out, 0.6290 with subject areas held
   out, **0.616** public (59086151);
 - its recall with prompts held out: Claude Fable 5 32.9%, GLM 5.3 32.7%, GLM 5.3 Flash 41.3%.
 
@@ -89,7 +90,7 @@ trained on that fold's passages; `W` is one number.
 **Candidate:** the system with the member blended in, as designed above.
 
 **The candidate becomes the system to build a submission for only if both hold:**
-1. On both splits it scores above the current best system.
+1. On both splits it scores above the 0.616 system.
 2. On at least one split the gain is at least +0.5 points with a 95% paired
    prompt-bootstrap interval above zero.
 
@@ -432,7 +433,8 @@ PYTHONPATH=src .venv/bin/python -m ntl.glm_likelihood_check --train data/raw/tra
 
 **Answer.** The notebook runs end to end with Internet off and writes a valid submission.
 Its rehearsal on official passages met the guard: the member's top label agreed on 91% of
-the scored passages. It has not been submitted.
+the scored passages. Version 1 was then submitted and scored 0.645
+([Submission result](#submission-result-59116106-november-29-2026-utc)).
 
 The notebook is the 0.616 notebook with one more stage. After the system has scored the
 test, the half of the passages with the most GLM probability is scored under both GLM
@@ -516,13 +518,80 @@ The rehearsal runs only when the test is the small visible file, so a scored rer
 - **The offline gain may not carry over in full.** The 0.616 system scored 1.0 to 1.3 points
   below its offline estimates.
 
-## Next step
+### Submission result (59116106, November 29, 2026 UTC)
 
-Submitting version 1 is the owner's decision. The check run did not meet the limit that
-was set for it; the evidence above is why the stage is still expected to help.
+Version 1 was submitted once, on the owner's decision. The check run had not met the limit
+set for it.
 
 ```sh
 .venv/bin/kaggle competitions submit name-that-llm \
   -k daichongwei06/name-that-llm-glm-likelihood-submission -v 1 -f submission.parquet \
   -m "0.616 system + GLM 5.3 likelihood member on the half with the most GLM probability"
 ```
+
+| System | Prompts held out | Subject areas held out | Public leaderboard |
+| --- | ---: | ---: | ---: |
+| ¼ incumbent + ¾ stage-2 adapters (59086151) | 0.6264 | 0.6290 | 0.616 |
+| The same with the GLM likelihood stage (59116106) | 0.6635 | 0.6653 | **0.645** |
+| Change, in points | +3.71 | +3.63 | **+2.9** |
+
+- **About four fifths of the offline gain carried over.** The public score is 1.8 and 2.0
+  points below the two offline estimates; for the 0.616 system it was 1.0 and 1.3 below.
+- **The gain is more than twice the noise of one public score.** A public study of this
+  leaderboard found that identical code varies by up to 0.012 between submissions.
+- **The scored rerun leaves no log.** The size of the gain says the stage ran. How many
+  passages it scored, and how long it took, are not known.
+- **The gain is larger than the stage's authors report on their stacks:** +0.7 public
+  points for their first version on a 0.682 stack, and +1.5 more for the version used here.
+  A plausible reading, not tested: a weaker system has more to gain from the same features.
+
+**Position.** On the public leaderboard downloaded on November 29, 2026 (21:41 UTC), 0.645
+is 3,485th of 7,441 teams; 0.616 would be 3,900th. The median team is at 0.632, 2,149 teams
+are at 0.70 or above, 1,618 are at 0.716 or above (the score of the public notebook this
+stage comes from), and the top score is 0.820.
+
+## Next step
+
+**No next experiment is decided.** The 0.645 system is the one to beat.
+
+**Where the 0.645 system still errs, offline.** Points of balanced accuracy lost by the
+candidate, out of fold on all 2,699 official passages. Computed once from the probe's
+scores; exploratory:
+
+| Errors | Prompts held out | Subject areas held out |
+| --- | ---: | ---: |
+| Between families | 13.6 | 13.8 |
+| Among the five GPT models | 7.6 | 7.6 |
+| Among the four Gemini models | 7.1 | 6.7 |
+| Among the five Claude models | 5.3 | 5.2 |
+| Between the two GLMs | 0.1 | 0.2 |
+| **All errors** | **33.7** | **33.5** |
+
+- **The two GLMs are no longer a source of error.**
+- **Gemini 3.7 Flash against 3.8 Flash is the largest pair: 3.3 and 3.1 points.** The
+  candidate confuses 46 and 44 passages of the two (prompts held out); the incumbent of
+  October confused 47 and 45. The adapters did not move this pair, and the
+  [pair specialist](gemini-pair.md) did not recover it either.
+- **Claude Fable 5 against the two GLMs costs 3.0 points on both splits.** 52 of the 149
+  Claude Fable 5 passages are still called a GLM (prompts held out).
+- **The likelihood features have no more to give on that pair.** A logistic regression on
+  the same 54 features, fit only on the Claude Fable 5 and GLM passages, separates them
+  worse than the 18-class member does: area under the curve 0.62 and 0.61 on the two
+  splits, against about 0.82 for the member and 0.84 for the candidate.
+- **The other errors are spread thinly:** no other pair costs more than 1.6 points.
+
+**Recommended: a second member trained like the adapters, on another backbone.**
+
+- **Changes to the adapters have moved the public score most:** +14.4 points for pool
+  pretraining and +4.3 for stage 2, against +2.9 for this stage.
+- **The errors are spread over every family.** A general member addresses that; a
+  specialist for one pair does not. The [GPT specialist](gpt-specialist.md) (+0.26 points)
+  and the [Gemini pair specialist](gemini-pair.md) were not promoted.
+- **The scored run has room:** about 3.9 of the 9 hours are used, and the whole present
+  system scores 4,000 passages in about 28 minutes.
+- **The cost is GPU time.** Pool pretraining of the present adapters took 12.4 hours on two
+  T4s and stage 2 took 3.2 hours, out of Kaggle's weekly GPU quota.
+- **The size of the gain is not known.** The public reports on adding a member to a stack
+  are mixed, and none of them is reproduced here.
+
+Before a second member leans further on the Open Pool, discussion 752084 should be read.
