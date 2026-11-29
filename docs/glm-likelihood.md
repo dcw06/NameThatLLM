@@ -428,9 +428,101 @@ PYTHONPATH=src .venv/bin/python -m ntl.glm_likelihood_check --train data/raw/tra
 # Likewise for --split topics8. The command exits with an error: the 95% limit is not met.
 ```
 
+## Submission notebook (private run, November 29, 2026)
+
+**Answer.** The notebook runs end to end with Internet off and writes a valid submission.
+Its rehearsal on official passages met the guard: the member's top label agreed on 91% of
+the scored passages. It has not been submitted.
+
+The notebook is the 0.616 notebook with one more stage. After the system has scored the
+test, the half of the passages with the most GLM probability is scored under both GLM
+models, and on those passages the label is the largest entry of
+`log p(system) + 1.0 · log p(member)`. The member and the weight are frozen
+(`artifacts/glm-likelihood/recipe.json`, fit on all 2,699 official passages).
+
+```sh
+PYTHONPATH=src .venv/bin/python scripts/prepare_pool_submission.py --username daichongwei06 \
+  --mix-recipe artifacts/pool-adapt/mix-recipe.json --start-recipe artifacts/pool-pretrain/mix-recipe.json \
+  --glm-recipe artifacts/glm-likelihood/recipe.json \
+  --glm-payload artifacts/glm-likelihood/public/v1-payload.tar.gz \
+  --glm-costs artifacts/glm-likelihood/costs.json \
+  --slug name-that-llm-glm-likelihood-submission --title "Name That LLM GLM likelihood submission" \
+  --output-dir artifacts/glm_likelihood_submission
+kaggle kernels push -p artifacts/glm_likelihood_submission       # private; version 1
+```
+
+The private run of `daichongwei06/name-that-llm-glm-likelihood-submission`, version 1, took
+137 minutes:
+
+| Check | Result |
+| --- | --- |
+| System on the rehearsal (4,000 copies of official passages) | Balanced accuracy 0.8562, limit 0.7220; labels reproduce the recorded ones on 99.875% |
+| GLM stage on the rehearsal | 400 passages scored under both models (223 distinct) |
+| Guard: the member's top label agrees with the recorded one | **91.3%** (limit 70%) |
+| Guard: mean difference in the member's probabilities | 0.0070 (limit 0.02) |
+| Labels the stage changed on the rehearsal | 62 of the 400 scored |
+| GLM stage on the visible test | 2 of the 3 passages scored, no label changed |
+| `submission.parquet` | 3 rows, the test's ids in order, valid labels |
+
+- **The guard's limits were set on the check run and met on new data.** The rehearsal ran
+  in another session, on another sample of official passages in other batches.
+- **The rehearsal is not an estimate of the score.** The system and the member were both
+  fit on the passages it scores.
+
+**Two copies of a passage in one run differ as much as a copy differs from the public
+table.** The rehearsal samples official passages with replacement, so 242 pairs of scored
+rows hold the same passage. The absolute difference in mean log-probability:
+
+| | GLM 5.3 Flash | GLM 5.3 |
+| --- | ---: | ---: |
+| Two copies in this run, median | 0.0010 | 0.021 |
+| Two copies in this run, pairs above 0.05 | 0 of 242 | 24 of 242 |
+| Two copies in this run, pairs above 1.0 | 0 | 2 |
+| A copy against the public table, median (223 passages) | 0.0009 | 0.017 |
+
+- **The instability of GLM 5.3 belongs to the computation**, not to a difference between
+  this project's setup and the public one. The public tables, which the member was fit and
+  validated on, carry it too.
+- **The two large differences are between copies in different batches of 8.** Copies in the
+  same batch differ by at most 0.12.
+
+**Time.** Scoring cost 1.93 s (Flash) and 3.05 s (GLM 5.3) per passage, and 527 s and 903 s
+per model besides.
+
+| Part of a scored rerun on about 4,000 passages | Seconds |
+| --- | ---: |
+| Setup and fitting the system | about 970 |
+| System on the test (as measured on the 4,000-row rehearsal) | about 1,670 |
+| GLM stage on 2,000 passages | about 11,400 |
+| **Total** | **about 14,000 (3.9 hours of the 9 allowed)** |
+
+The rehearsal runs only when the test is the small visible file, so a scored rerun skips it.
+
+**What the notebook does when something goes wrong in a scored rerun:**
+
+| Event | What happens |
+| --- | --- |
+| The time is short (the GLM models must finish within 8 hours of the start) | Fewer passages are scored, in order of GLM probability. Below 50, the system's labels are submitted unchanged. |
+| The binary or the pipeline fails for another reason | The notebook stops, and the submission fails without a score. |
+| The stage would change more than 25% of all labels | The notebook stops, and the submission fails without a score. |
+
+**Not established:**
+
+- **The binary is another participant's build**, pinned by its hash. It was not rebuilt
+  from the published patch.
+- **Discussion 752084** (the host's ruling on generated data and flagged pool passages) has
+  still not been read directly for this project. The system under this stage was pretrained
+  on the Open Pool.
+- **The offline gain may not carry over in full.** The 0.616 system scored 1.0 to 1.3 points
+  below its offline estimates.
+
 ## Next step
 
-Build the submission notebook: the current system, then the likelihood stage on the half of
-the test with the most GLM probability, with the member and `W` frozen on all official
-passages. Run it privately first. Whether to submit it is the owner's decision, because the
-check did not meet the limit that was set for it.
+Submitting version 1 is the owner's decision. The check run did not meet the limit that
+was set for it; the evidence above is why the stage is still expected to help.
+
+```sh
+.venv/bin/kaggle competitions submit name-that-llm \
+  -k daichongwei06/name-that-llm-glm-likelihood-submission -v 1 -f submission.parquet \
+  -m "0.616 system + GLM 5.3 likelihood member on the half with the most GLM probability"
+```

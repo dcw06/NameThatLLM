@@ -45,6 +45,7 @@ The [GLM likelihood probe](docs/glm-likelihood.md) adds public likelihood featur
 open-weight GLM 5.3 models. Offline it lifts that system to 0.6635 (+3.7 points), mostly by
 telling GLM 5.3 from GLM 5.3 Flash. A private check run computed the features in a notebook
 of this project: the blend's labels from them are as accurate as from the public features.
+The submission notebook with this stage has run privately and has not been submitted.
 
 ## Local setup
 
@@ -220,7 +221,15 @@ the member's top label agreed on 85% of the passages, below the 95% limit set fo
 The blend's labels were as accurate from the computed features as from the public ones (209
 and 209 correct of 300 with prompts held out, 212 and 210 with subject areas held out;
 system 190 and 200). Scoring takes 1.8 and 3.3 seconds per passage, so half of a
-4,000-passage test takes about 3.2 hours. The next step is a private run of the submission
-notebook.
+4,000-passage test takes about 3.2 hours.
+
+The submission notebook with this stage ran privately on Kaggle (November 29, 2026;
+`daichongwei06/name-that-llm-glm-likelihood-submission`, version 1, 137 minutes). Its
+rehearsal scored 400 official passages under both models: the member's top label agreed
+with the recorded one on 91% of them, above the 70% guard that replaced the check's limit.
+Two copies of one passage in the same run differ as much as a copy differs from the public
+table, so the instability of the GLM 5.3 features belongs to the computation. A scored
+rerun is estimated at 3.9 of the 9 hours allowed. The notebook has not been submitted;
+that is the owner's decision.
 The written final deadline is January 13, 2027, while live metadata previously showed
 January 14; plan for the earlier date until the host resolves the discrepancy.
