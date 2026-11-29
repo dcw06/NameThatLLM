@@ -187,3 +187,38 @@ def test_the_command_checks_what_it_compares_and_writes_the_report(tmp_path):
     write_probabilities(ids, incumbent, tmp_path / "adapted.parquet")
     with pytest.raises(ValueError, match="not the ones stage 2 was compared on"):
         gl.main(arguments)
+
+
+def test_computed_features_are_compared_through_the_member(tmp_path):
+    from ntl import glm_likelihood_check as check
+
+    official, rng = official_frame(), np.random.default_rng(11)
+    official.to_csv(tmp_path / "train.csv", index=False)
+    truth, made = targets_of(official), tables(official, rng)
+    public = {model: made[model][list(gl.FEATURES)].to_numpy() for model in gl.MODELS}
+    rows = rng.permutation(len(official))[:40]
+    near = {model: public[model][rows] + 1e-4 * rng.normal(size=(40, len(gl.FEATURES))) for model in gl.MODELS}
+    report = check.agreement(public, near, rows, truth)
+    assert report["reproduced"] and report["member"]["argmax_agreement"] >= 0.95
+    assert report["member"]["mean_abs_difference"] < 1e-3 and report["passages"] == 40
+    assert max(report["features"]["flash"]["max_abs_difference_in_sd"].values()) < 1e-2
+    # Features of other passages: the member no longer says the same.
+    other = {model: public[model][rng.permutation(len(official))[:40]] for model in gl.MODELS}
+    assert not check.agreement(public, other, rows, truth)["reproduced"]
+    # The command reads the sample from the computed tables and refuses on disagreement.
+    arguments = ["--train", str(tmp_path / "train.csv"), "--output", str(tmp_path / "agreement.json")]
+    for model in gl.MODELS:
+        made[model].to_csv(tmp_path / f"{model}.csv", index=False)
+        made[model].iloc[rows].to_csv(tmp_path / f"{model}-computed.csv", index=False)
+        arguments += [f"--{model}", str(tmp_path / f"{model}.csv"),
+                      f"--computed-{model}", str(tmp_path / f"{model}-computed.csv")]
+    assert check.main(arguments) == 0
+    written = json.loads((tmp_path / "agreement.json").read_text())
+    assert written["member"]["argmax_agreement"] == 1.0 and written["features"]["glm53"]["same_token_count"] == 40
+    made["flash"].iloc[rows[::-1]].assign(id=made["flash"]["id"].to_numpy()[rows]).to_csv(
+        tmp_path / "flash-computed.csv", index=False)
+    with pytest.raises(SystemExit, match="do not reproduce"):
+        check.main(arguments)
+    made["flash"].iloc[rows[:-1]].to_csv(tmp_path / "flash-computed.csv", index=False)
+    with pytest.raises(ValueError, match="same official passages"):
+        check.main(arguments)
