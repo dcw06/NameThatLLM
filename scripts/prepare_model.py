@@ -60,6 +60,13 @@ MODEL_SPECS = {
         "model_type": "qwen3_5", "hidden_size": 4096, "num_hidden_layers": 32,
         "nested_text": True,
     },
+    # Second backbone of the pool-pretrained adapters (docs/second-member.md). The repository
+    # also holds the same weights as one file, which would double the snapshot.
+    "mistralai/Mistral-7B-v0.3": {
+        "revision": "caa1feb0e54d415e2df31207e5f4e273e33509b1",
+        "model_type": "mistral", "hidden_size": 4096, "num_hidden_layers": 32,
+        "ignore": ["consolidated.safetensors"],
+    },
 }
 METADATA_PATTERNS = [
     "*.json", "tokenizer*", "vocab*", "merges*", "spm.model",
@@ -255,11 +262,12 @@ def prepare_snapshot(
     if not metadata_only:
         patterns.append("pytorch_model.bin" if repo_id.startswith("microsoft/")
                         else "*.safetensors")
+    request = {"repo_id": repo_id, "revision": revision, "local_dir": str(directory),
+               "allow_patterns": patterns, "token": False, "max_workers": 4}
+    if spec.get("ignore"):
+        request["ignore_patterns"] = list(spec["ignore"])
     try:
-        (downloader or _download_snapshot)(
-            repo_id=repo_id, revision=revision, local_dir=str(directory),
-            allow_patterns=patterns, token=False, max_workers=4,
-        )
+        (downloader or _download_snapshot)(**request)
     except SnapshotError:
         raise
     except Exception:

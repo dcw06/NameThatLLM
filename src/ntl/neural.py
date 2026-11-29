@@ -30,6 +30,15 @@ from .gemini import _initialize_cuda_memory_stats
 
 MODEL_ID = "Qwen/Qwen3-8B-Base"
 MODEL_REVISION = "49e3418fbbbca6ecbdf9608b4d22e5a407081db4"
+# Backbones a snapshot may hold, as scripts/prepare_model.py pins them. Each has decoder blocks
+# named `layers.N` with `self_attn`, `mlp` and `post_attention_layernorm`, which the adapters
+# and the hidden-state guards of ntl.pool_pretrain rely on.
+BACKBONES = {
+    MODEL_ID: {"revision": MODEL_REVISION, "model_type": "qwen3", "num_hidden_layers": 36, "hidden_size": 4096,
+               "name": "Qwen3-8B-Base"},
+    "mistralai/Mistral-7B-v0.3": {"revision": "caa1feb0e54d415e2df31207e5f4e273e33509b1", "model_type": "mistral",
+                                  "num_hidden_layers": 32, "hidden_size": 4096, "name": "Mistral-7B-v0.3"},
+}
 
 
 @dataclass(frozen=True)
@@ -56,23 +65,28 @@ class FrozenConfig:
             raise ValueError("Invalid token limit, batch size, or regularization")
 
 
-def validate_snapshot(directory: str | Path, *, weights: bool = True) -> dict:
+def validate_snapshot(directory: str | Path, *, weights: bool = True, model_id: str | None = MODEL_ID) -> dict:
     """Reject mutable/wrong model inputs before loading any serialized weights.
 
     With weights=False, a tokenizer-only snapshot of the pinned revision is accepted.
+    `model_id` names the backbone the caller expects; None accepts any backbone of BACKBONES.
     """
     directory = Path(directory)
     manifest_path = directory / "snapshot_manifest.json"
     if not manifest_path.is_file():
         raise ValueError("Missing snapshot_manifest.json; run scripts/prepare_model.py first")
     manifest = json.loads(manifest_path.read_text())
+    expected = manifest.get("repo_id") if model_id is None else model_id
+    spec = BACKBONES.get(expected)
+    if spec is None:
+        raise ValueError("Snapshot is not one of the pinned backbones")
     if (
         manifest.get("schema_version") != 1
-        or manifest.get("repo_id") != MODEL_ID
-        or manifest.get("revision") != MODEL_REVISION
+        or manifest.get("repo_id") != expected
+        or manifest.get("revision") != spec["revision"]
         or (weights and manifest.get("includes_weights") is not True)
     ):
-        raise ValueError(f"Snapshot must contain the pinned Qwen3-8B-Base {'weights' if weights else 'tokenizer'}")
+        raise ValueError(f"Snapshot must contain the pinned {spec['name']} {'weights' if weights else 'tokenizer'}")
     entries = manifest.get("files", [])
     if not entries:
         raise ValueError("Snapshot has no recorded files")
@@ -86,12 +100,8 @@ def validate_snapshot(directory: str | Path, *, weights: bool = True) -> dict:
     if weights and not any(str(item["path"]).endswith(".safetensors") for item in entries):
         raise ValueError("Expected safetensors model weights")
     architecture = json.loads((directory / "config.json").read_text())
-    if (
-        architecture.get("model_type") != "qwen3"
-        or architecture.get("num_hidden_layers") != 36
-        or architecture.get("hidden_size") != 4096
-    ):
-        raise ValueError("Snapshot architecture is not the selected full Qwen3-8B-Base")
+    if any(architecture.get(field) != spec[field] for field in ("model_type", "num_hidden_layers", "hidden_size")):
+        raise ValueError(f"Snapshot architecture is not the selected full {spec['name']}")
     return manifest
 
 
@@ -119,11 +129,21 @@ def _versions() -> dict:
 
 def load_tokenizer(model_path: str | Path):
     """The snapshot's tokenizer as the frozen recipe configures it; reads no model weights."""
-    from transformers import AutoTokenizer
+    from transformers import AutoTokenizer, PreTrainedTokenizerFast
 
-    tokenizer = AutoTokenizer.from_pretrained(
-        str(model_path), local_files_only=True, trust_remote_code=False, padding_side="right"
-    )
+    settings_path = Path(model_path) / "tokenizer_config.json"
+    settings = json.loads(settings_path.read_text()) if settings_path.is_file() else {}
+    if (settings.get("tokenizer_class") in ("LlamaTokenizer", "LlamaTokenizerFast")
+            and (Path(model_path) / "tokenizer.json").is_file()):
+        # Mistral: the published tokenizer.json is read as it is. AutoTokenizer would rebuild it
+        # from the SentencePiece model, which needs protobuf; the offline runtime does not carry
+        # it. The snapshot decides this, not the environment, so every run tokenizes alike.
+        tokenizer = PreTrainedTokenizerFast.from_pretrained(
+            str(model_path), local_files_only=True, padding_side="right")
+    else:
+        tokenizer = AutoTokenizer.from_pretrained(
+            str(model_path), local_files_only=True, trust_remote_code=False, padding_side="right"
+        )
     if tokenizer.pad_token_id is None:
         if tokenizer.eos_token_id is None:
             raise ValueError("Tokenizer has neither pad nor EOS token")
@@ -131,13 +151,17 @@ def load_tokenizer(model_path: str | Path):
     return tokenizer
 
 
-def load_backbone(model_path: str | Path, config: FrozenConfig) -> tuple:
+def load_backbone(model_path: str | Path, config: FrozenConfig, *, model_id: str | None = MODEL_ID) -> tuple:
     """Load the pinned tokenizer and truncated backbone exactly as the frozen recipe does.
 
     Returns (tokenizer, model, device, dtype, manifest); shared by extraction and adaptation.
+    `model_id` is the backbone the snapshot must hold; None accepts any of BACKBONES.
     """
     config.validate()
-    manifest = validate_snapshot(model_path)
+    manifest = validate_snapshot(model_path, model_id=model_id)
+    full_depth = BACKBONES.get(manifest.get("repo_id"), {}).get("num_hidden_layers")
+    if full_depth is not None and config.retained_layers > full_depth:
+        raise ValueError("retained_layers exceeds the backbone's decoder blocks")
     try:
         import torch
         from transformers import AutoConfig, AutoModel, BitsAndBytesConfig
@@ -178,7 +202,7 @@ def load_backbone(model_path: str | Path, config: FrozenConfig) -> tuple:
             bnb_4bit_use_double_quant=True,
             bnb_4bit_compute_dtype=torch.float16,
         )
-    # AutoModel loads Qwen3Model, avoiding the unused language-model vocabulary head.
+    # AutoModel loads the bare decoder (Qwen3Model), avoiding the unused language-model vocabulary head.
     # num_hidden_layers controls instantiation, so discarded upper blocks never reside on GPU.
     model = AutoModel.from_pretrained(str(model_path), **load_args).eval()
     return tokenizer, model, device, dtype, manifest

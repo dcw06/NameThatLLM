@@ -52,6 +52,29 @@ def save_model(directory):
     return directory
 
 
+def save_mistral(directory):
+    """A four-block Mistral whose tokenizer opens every passage with a begin-of-sequence token."""
+    import torch
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+    from tokenizers.processors import TemplateProcessing
+    from transformers import MistralConfig, MistralForCausalLM, PreTrainedTokenizerFast
+
+    vocabulary = VOCABULARY | {"[BOS]": len(VOCABULARY)}
+    torch.manual_seed(5)
+    MistralForCausalLM(MistralConfig(
+        vocab_size=len(vocabulary), hidden_size=16, intermediate_size=32, num_hidden_layers=4,
+        num_attention_heads=2, num_key_value_heads=2, max_position_embeddings=64, attention_dropout=0.0,
+        pad_token_id=0, eos_token_id=1, bos_token_id=vocabulary["[BOS]"])).save_pretrained(directory)
+    core = Tokenizer(WordLevel(vocabulary, unk_token="[UNK]"))
+    core.pre_tokenizer = Whitespace()
+    core.post_processor = TemplateProcessing(single="[BOS] $A", special_tokens=[("[BOS]", vocabulary["[BOS]"])])
+    PreTrainedTokenizerFast(tokenizer_object=core, pad_token="[PAD]", eos_token="[EOS]", unk_token="[UNK]",
+                            bos_token="[BOS]").save_pretrained(directory)
+    return directory
+
+
 def accept_synthetic_snapshot():
     neural.validate_snapshot = lambda *_, **__: {"repo_id": "synthetic", "revision": "synthetic"}
 
@@ -235,6 +258,46 @@ def test_guards_bound_hidden_states_count_what_they_bound_and_are_exact_within_r
         scores = wide.module(input_ids=encoded["input_ids"], attention_mask=encoded["attention_mask"])
     report = wide.guard_report()
     assert torch.isfinite(scores).all() and sum(report["nan"].values()) > 0 and report["first_block"] == 0
+
+
+def test_a_second_backbone_trains_and_its_opening_token_is_left_out_of_the_means(tiny, tmp_path, monkeypatch):
+    import torch
+
+    model = save_mistral(tmp_path / "mistral")
+    trainer = pool_pretrain.Trainer(model, CONFIG, "cpu")
+    opening = trainer.tokenizer.bos_token_id
+    texts = tiny["pool"]["text"].tolist()[:5]
+    encoded = trainer._encode(texts)
+    assert trainer.unpooled == opening and (encoded["input_ids"][:, 0] == opening).all()
+    # Adapters sit on the seven projections of each retained block, as on Qwen.
+    assert sum("lora_A" in name for name in trainer.names) == 7 * CONFIG.retained_layers
+    trainer.module.eval()
+
+    def head(mask):
+        pooled = neural.masked_layer_mean(states, mask, CONFIG.readout_layers)
+        parts = pooled.view(len(texts), len(CONFIG.readout_layers), -1)
+        return trainer.module.linear(torch.cat(
+            [norm(parts[:, index]) for index, norm in enumerate(trainer.module.norms)], dim=-1))
+
+    with torch.inference_mode():
+        scores = trainer.module(input_ids=encoded["input_ids"], attention_mask=encoded["attention_mask"])
+        states = trainer.module.backbone(input_ids=encoded["input_ids"], attention_mask=encoded["attention_mask"],
+                                         output_hidden_states=True, use_cache=False).hidden_states
+        text_only = encoded["attention_mask"].clone()
+        text_only[:, 0] = 0
+        assert torch.allclose(scores, head(text_only), atol=1e-6)
+        assert not torch.allclose(scores, head(encoded["attention_mask"]), atol=1e-6)
+    # Qwen's tokenizer adds no such token, so nothing is left out there.
+    assert pool_pretrain.Trainer(tiny["model"], CONFIG, "cpu").unpooled is None
+    status = pool_pretrain.train(tiny["official"], tiny["pool"], tiny["manifest"], model, tmp_path / "run", CONFIG,
+                                 device="cpu", max_steps=4, eval_every=2)
+    assert status["step"] == 4 and status["backbone"] == "synthetic" and status["model_revision"] == "synthetic"
+    assert status["official"]["log_loss"] > 0 and status["skipped_steps"] == 0
+    # Another backbone's checkpoint is refused: the identity records the revision it was trained on.
+    monkeypatch.setattr(neural, "validate_snapshot", lambda *_, **__: {"repo_id": "synthetic", "revision": "another"})
+    with pytest.raises(ValueError, match="different configuration"):
+        pool_pretrain.train(tiny["official"], tiny["pool"], tiny["manifest"], model, tmp_path / "other", CONFIG,
+                            device="cpu", max_steps=6, resume=tmp_path / "run")
 
 
 def test_non_finite_gradients_stop_training_with_the_dedicated_error(tiny):

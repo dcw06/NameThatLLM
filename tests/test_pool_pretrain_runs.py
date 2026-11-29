@@ -106,3 +106,55 @@ def test_selection_of_another_pool_release_is_refused(selection, tmp_path):
     (selection / "selection.json").write_text(json.dumps({**manifest, "pool_sha256": "0" * 64}))
     with pytest.raises(ValueError, match="audited pool release"):
         helper.build("example_user", tmp_path / "x", "train", "s", "t", selection_dir=selection)
+
+
+def test_a_second_backbone_attaches_its_own_snapshot_and_checks_it(selection, tmp_path):
+    other = "mistralai/Mistral-7B-v0.3"
+    revision = pool_pretrain.neural.BACKBONES[other]["revision"]
+    helper.build("example_user", tmp_path / "second", "train", "pool-pretrain2-a", "Pool pretrain 2 a",
+                 selection_dir=selection, backbone=other, train_hours=9.5)
+    metadata = json.loads((tmp_path / "second" / "kernel-metadata.json").read_text())
+    assert metadata["kernel_sources"] == [helper.BACKBONES[other]["kernel"], helper.DEPENDENCY_KERNEL]
+    assert metadata["is_private"] and metadata["enable_internet"] is False
+    manifest = json.loads((tmp_path / "second" / "bundle-manifest.json").read_text())
+    assert manifest["backbone"] == other and manifest["settings"]["TRAIN_HOURS"] == 9.5
+    source = code(tmp_path / "second")
+    assert f'manifest.get("repo_id") != "{other}"' in source and f'manifest.get("revision") != "{revision}"' in source
+    assert '!= ("mistral", 4096, 32)' in source and 'manifest.get("repo_id") != "Qwen/Qwen3-8B-Base"' not in source
+    assert "Attach one pinned Mistral-7B-v0.3 snapshot" in source
+    # The first backbone's notebook is as it was.
+    helper.build("example_user", tmp_path / "first", "train", "pool-pretrain-a", "Pool pretrain a",
+                 selection_dir=selection)
+    first = code(tmp_path / "first")
+    assert 'manifest.get("repo_id") != "Qwen/Qwen3-8B-Base"' in first and '!= ("qwen3", 4096, 36)' in first
+    assert json.loads((tmp_path / "first" / "bundle-manifest.json").read_text())["backbone"] == helper.DEFAULT_BACKBONE
+    with pytest.raises(ValueError, match="pinned backbones"):
+        helper.build("example_user", tmp_path / "x", "train", "s", "t", selection_dir=selection,
+                     backbone="someone/unreviewed")
+
+
+def test_model_input_notebook_downloads_only_the_pinned_revision(tmp_path):
+    other = "mistralai/Mistral-7B-v0.3"
+    revision = pool_pretrain.neural.BACKBONES[other]["revision"]
+    result = helper.build_model_input("example_user", tmp_path / "model", other)
+    assert result["kernel_id"] == "example_user/name-that-llm-mistral-model-input"
+    metadata = json.loads((tmp_path / "model" / "kernel-metadata.json").read_text())
+    assert metadata["is_private"] and metadata["enable_internet"] and metadata["enable_gpu"] is False
+    assert metadata["kernel_sources"] == [] and metadata["dataset_sources"] == []
+    source = code(tmp_path / "model")
+    assert f"'--repo-id', '{other}'" in source.replace('"', "'") and revision in source
+    assert "/kaggle/working/mistral-7b-v0.3" in source and "consolidated.safetensors" in source
+    # The training notebooks attach version 1 of exactly this notebook.
+    assert helper.BACKBONES[other]["kernel"].split("/")[1:] == ["name-that-llm-mistral-model-input", "1"]
+    with pytest.raises(ValueError, match="prepare_blend_submission"):
+        helper.build_model_input("example_user", tmp_path / "x", helper.DEFAULT_BACKBONE)
+
+
+def test_probe_settings_can_be_limited_from_the_command_line(selection, tmp_path, capsys):
+    assert helper.main(["--username", "example_user", "--mode", "probe", "--slug", "probe2", "--title", "Probe 2",
+                        "--backbone", "mistralai/Mistral-7B-v0.3", "--benchmark-settings", "16:on", "8:on",
+                        "--selection-dir", str(selection), "--output-dir", str(tmp_path / "probe")]) == 0
+    assert "BENCHMARK_GROUPS = [['16:on'], ['8:on']]" in code(tmp_path / "probe")
+    with pytest.raises(SystemExit):
+        helper.main(["--username", "example_user", "--mode", "train", "--output-dir", str(tmp_path / "x")])
+    capsys.readouterr()

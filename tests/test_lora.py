@@ -137,7 +137,8 @@ def test_control_trains_on_the_adapted_models_batches(tiny, monkeypatch):
     assert len(set(adapted.lengths)) > 1
     # Batches are a function of the lengths and the seed alone, so equal lengths mean equal batches.
     np.testing.assert_array_equal(control.lengths, adapted.lengths)
-    assert checks == [{}, {"weights": False}]  # the control checks the pin of its weightless snapshot
+    # The adapted model demands the first backbone; the control checks the pin of its weightless snapshot.
+    assert checks == [{"model_id": neural.MODEL_ID}, {"weights": False}]
     with pytest.raises(ValueError, match="tokenizer"):
         lora.Experiment(tiny["train"], tiny["cached"], adapters=False, **common)
 

@@ -247,7 +247,10 @@ def _bounded(torch, tensor, limit: float):
     return torch.clamp(torch.nan_to_num(tensor, nan=0.0), min=-limit, max=limit)
 
 
-def _classifier(torch, backbone, config: PretrainConfig, device):
+def _classifier(torch, backbone, config: PretrainConfig, device, unpooled: int | None = None):
+    """The head on the adapted backbone. `unpooled` is a token id whose positions are the
+    model's input but are left out of the means (see Trainer)."""
+
     class Classifier(torch.nn.Module):
         def __init__(self):
             super().__init__()
@@ -266,7 +269,8 @@ def _classifier(torch, backbone, config: PretrainConfig, device):
             # exactly as the next block receives them.
             states = {layer: _bounded(torch, output.hidden_states[layer], config.clamp_hidden)
                       for layer in config.readout_layers}
-            pooled = neural.masked_layer_mean(states, attention_mask, config.readout_layers)
+            mask = attention_mask if unpooled is None else attention_mask * (input_ids != unpooled)
+            pooled = neural.masked_layer_mean(states, mask, config.readout_layers)
             parts = pooled.view(pooled.shape[0], len(self.norms), -1)
             return self.linear(torch.cat([norm(parts[:, index]) for index, norm in enumerate(self.norms)], dim=-1))
 
@@ -288,13 +292,22 @@ class Trainer:
         frozen = neural.FrozenConfig(retained_layers=config.retained_layers, pool_layers=config.readout_layers,
                                      quantization=config.quantization, max_length=config.max_length,
                                      seed=config.seed, device=device)
-        self.tokenizer, backbone, self.device, _, self.manifest = neural.load_backbone(model_path, frozen)
+        # The snapshot names the backbone: any pinned one is accepted, and a checkpoint is tied
+        # to it by the revision that every identity records.
+        self.tokenizer, backbone, self.device, _, self.manifest = neural.load_backbone(
+            model_path, frozen, model_id=None)
+        # Mistral's tokenizer opens every passage with a begin-of-sequence token, which Qwen's
+        # does not. That position holds no text: the model still reads it, and the means that
+        # the head reads leave it out, so both backbones pool the passage's own tokens.
+        opening = self.tokenizer("a")["input_ids"][:1]
+        self.unpooled = (opening[0] if opening and self.tokenizer.bos_token_id is not None
+                         and opening[0] == self.tokenizer.bos_token_id else None)
         self.cuda = str(self.device).startswith("cuda")
         backbone.config.use_cache = False
         self.backbone = backbone
         self.set_checkpointing(config.gradient_checkpointing)
         backbone.enable_input_require_grads()
-        # The bare Qwen3Model names blocks "layers.N" with no prefix, which peft's
+        # The bare decoder (Qwen3Model, MistralModel) names blocks "layers.N" with no prefix, which peft's
         # layers_to_transform cannot match; a full-name pattern selects the same modules.
         layers = "|".join(str(index) for index in range(config.retained_layers))
         modules = "|".join(config.target_modules)
@@ -303,7 +316,7 @@ class Trainer:
             r=config.rank, lora_alpha=config.alpha, lora_dropout=config.dropout, bias="none",
             target_modules=rf"(?:.*\.)?layers\.(?:{layers})\.(?:self_attn|mlp)\.(?:{modules})"))
         self._install_guards()
-        self.module = _classifier(torch, adapted, config, self.device)
+        self.module = _classifier(torch, adapted, config, self.device, self.unpooled)
         self.parallel = self.module
         if self.world > 1:
             import torch.distributed as dist
@@ -650,6 +663,7 @@ def train(official: pd.DataFrame, selected: pd.DataFrame, manifest: dict, model_
 
     if main:
         print(json.dumps({"event": "start", "first_step": first, "total_steps": total, "pool_rows": len(selected),
+                          "backbone": trainer.manifest.get("repo_id"), "unpooled_token": trainer.unpooled,
                           "processes": trainer.world, "trainable_parameters": sum(v.numel() for v in trainer.parameters),
                           "micro_batch": config.micro_batch, "step_batches": config.step_batches}), flush=True)
     torch = trainer.torch
@@ -712,6 +726,7 @@ def train(official: pd.DataFrame, selected: pd.DataFrame, manifest: dict, model_
               "official": {key: evaluations[-1][key] for key in ("balanced_accuracy", "accuracy", "log_loss")},
               "checkpoint": f"checkpoint-{step:06d}", "selection": {key: manifest[key] for key in (
                   "pool_rows", "selected_rows", "excluded_rows", "kb_proxy_rows", "kb_proxy_after_ruling_rows")},
+              "backbone": trainer.manifest.get("repo_id"), "model_revision": trainer.manifest.get("revision"),
               "versions": neural._versions()}
     _json(output / "status.json", status)
     print(json.dumps({"event": "status", **status}), flush=True)

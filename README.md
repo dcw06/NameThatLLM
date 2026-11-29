@@ -46,6 +46,8 @@ telling GLM 5.3 from GLM 5.3 Flash. A private check run computed the features in
 of this project: the blend's labels from them are as accurate as from the public features.
 Submitted with this stage, the system is the current best: **0.645** on the public
 leaderboard, +2.9 points.
+A [second member](docs/second-member.md) is being trained the same way as the adapters on
+another backbone, Mistral-7B-v0.3. Nothing is scored yet.
 
 ## Local setup
 

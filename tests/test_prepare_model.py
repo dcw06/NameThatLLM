@@ -159,6 +159,16 @@ class PrepareModelTests(unittest.TestCase):
                               metadata_only=True, downloader=self.downloader)
         self.assertEqual(prep.verify_snapshot(qwen35)["repo_id"], "Qwen/Qwen3.5-9B")
 
+    def test_mistral_leaves_out_the_single_file_copy_of_its_weights(self):
+        manifest = self.prepare(repo_id="mistralai/Mistral-7B-v0.3")
+        self.assertTrue(manifest["includes_weights"])
+        self.assertEqual(self.calls[0]["ignore_patterns"], ["consolidated.safetensors"])
+        self.assertIn("*.safetensors", self.calls[0]["allow_patterns"])
+        self.assertEqual(prep.verify_snapshot(self.destination)["repo_id"], "mistralai/Mistral-7B-v0.3")
+        # Models without such a copy ask for no exclusion at all.
+        prep.prepare_snapshot(self.destination.parent / "qwen", metadata_only=True, downloader=self.downloader)
+        self.assertNotIn("ignore_patterns", self.calls[-1])
+
 
 if __name__ == "__main__":
     unittest.main()
