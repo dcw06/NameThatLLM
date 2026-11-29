@@ -137,7 +137,7 @@ def test_freezing_refuses_another_system_or_other_tables(frozen):
         glm_stage.main(frozen["freeze"])
 
 
-def test_the_blend_changes_only_scored_passages(frozen, tmp_path):
+def test_the_blend_changes_only_scored_passages(frozen, tmp_path, monkeypatch):
     recipe, public, truth = frozen["recipe"], frozen["public"], frozen["truth"]
     system = system_scores(truth, np.random.default_rng(1))
     test = pd.DataFrame({"id": frozen["official"]["id"], "text": frozen["official"]["text"]})
@@ -157,11 +157,17 @@ def test_the_blend_changes_only_scored_passages(frozen, tmp_path):
                                     tmp_path / "kept.parquet")
     assert (kept["model"].to_numpy() == before).all() and profile["changed"] == 0 and profile["scored"] == 0
     # Features of other passages change far too many labels, and nothing is written.
+    monkeypatch.setattr(glm_stage, "GUARD_ROWS", 100)
     wrong = np.roll(np.arange(len(truth)), 7)
     with pytest.raises(ValueError, match="not the features the member knows"):
         glm_stage.blend(test, system, dict(recipe, weight=50.0), np.arange(len(truth)), public["flash"][wrong],
                         public["glm53"][wrong], tmp_path / "wrong.parquet")
     assert not (tmp_path / "wrong.parquet").exists()
+    # A test of a few passages is not held to that share: one changed label of three is 33%.
+    few = np.flatnonzero(np.isin(truth, [GLM, FLASH]))[:3]
+    _, profile = glm_stage.blend(test.iloc[few], system[few], dict(recipe, weight=50.0), np.arange(3),
+                                 public["flash"][wrong][few], public["glm53"][wrong][few], tmp_path / "few.parquet")
+    assert profile["rows"] == 3 and profile["changed"] >= 1
 
 
 def test_reproduction_compares_with_the_recorded_member(frozen):

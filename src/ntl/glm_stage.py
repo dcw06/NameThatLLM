@@ -39,8 +39,10 @@ SEQ_BATCH = 8
 MIN_AGREEMENT = glm_likelihood_check.MIN_AGREEMENT
 MAX_MEAN_DIFFERENCE = glm_likelihood_check.MAX_MEAN_DIFFERENCE
 # The blend changed about one label in eight out of fold. Far more means the features are not
-# the ones the member was fit on, and nothing is written.
+# the ones the member was fit on, and nothing is written. A test of a few passages can change
+# that share by chance, so the guard needs this many.
 MAX_CHANGED = 0.25
+GUARD_ROWS = 200
 # Fewer scored passages than this: the system's labels are kept as they are.
 MIN_PASSAGES = 50
 # The pipeline's exit code when its time budget is not enough.
@@ -160,7 +162,7 @@ def blend(test: pd.DataFrame, system: np.ndarray, recipe: dict, rows: np.ndarray
         member = member_log_probabilities(recipe, flash, glm53)
         after[rows] = (np.log(np.maximum(system[rows], gl.FLOOR)) + weight * member).argmax(axis=1)
     changed = float((before != after).mean())
-    if changed > MAX_CHANGED:
+    if changed > MAX_CHANGED and len(test) >= GUARD_ROWS:
         raise ValueError(f"The stage changes {changed:.1%} of the labels: these are not the features the member knows")
     submission = write_submission(test["id"], np.asarray(LABELS)[after].tolist(), output)
     profile = {"rows": len(test), "weight": weight, "scored": len(rows), "changed": int((before != after).sum()),
