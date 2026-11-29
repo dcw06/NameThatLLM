@@ -36,7 +36,10 @@ Pool before any official passage is seen: stage 1 of a two-stage adaptation. It 
 on the official passages, and 0.6183 mixed with the incumbent. That mix is the submitted
 system: **0.573** on the public leaderboard.
 [Stage 2](docs/pool-adapt.md) adapts those adapters to the official passages for two epochs,
-validated with prompts and with whole subject areas held out.
+validated with prompts and with whole subject areas held out. The adapters rise to 0.6220.
+Mixed with the incumbent they beat the submitted system by +2.8 points with subject areas
+held out, but by only +0.4 with prompts held out, so the rule for replacing the submitted
+system is not met.
 
 ## Local setup
 
@@ -185,7 +188,13 @@ classes and lose 8 points on GLM 5.3. With subject areas held out instead of pro
 mix ran on Kaggle in 38 minutes; rescoring 4,000 official passages there agrees with the
 recorded predictions on 99.9% of rows. Submitted (59071493), it scored **0.573** public
 balanced accuracy, +14.4 points over the incumbent's 0.429 and 2.8 to 4.5 points below the
-offline estimates. [Stage 2](docs/pool-adapt.md) (adaptation to the official passages) was
-launched on November 28, 2026; its results are not in yet.
+offline estimates. [Stage 2](docs/pool-adapt.md) (two epochs on the official passages, run on
+November 28, 2026) lifts the adapters alone from 0.5942 to **0.6220** with prompts held out
+(+2.78 points, 95% interval [+1.41, +4.18]) and to 0.6264 with subject areas held out. The
+candidate, the incumbent mixed with the stage-2 adapters at a cross-fitted weight (¾ in nine
+of ten folds), scores 0.6223 and 0.6290 against the submitted mix's 0.6183 and 0.6009: +0.41
+points with prompts held out ([−0.78, +1.63]) and +2.81 with subject areas held out
+([+1.56, +4.11]). The rule fixed before the run asked for a clear gain on both, so the
+candidate does not replace the submitted system under it.
 The written final deadline is January 13, 2027, while live metadata previously showed
 January 14; plan for the earlier date until the host resolves the discrepancy.
