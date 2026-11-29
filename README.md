@@ -41,6 +41,9 @@ Mixed with the incumbent they beat the first mix by +2.8 points with subject are
 but by only +0.4 with prompts held out, so the rule for replacing it was not met. Submitted
 anyway on the owner's decision, the stage-2 mix is the current best system: **0.616** on the
 public leaderboard.
+The [GLM likelihood probe](docs/glm-likelihood.md) adds public likelihood features under the
+open-weight GLM 5.3 models. Offline it lifts that system to 0.6635 (+3.7 points), mostly by
+telling GLM 5.3 from GLM 5.3 Flash. No notebook of this project has run the two models yet.
 
 ## Local setup
 
@@ -201,5 +204,15 @@ Its [submission notebook](docs/pool-adapt.md#submission-notebook) was prepared a
 on Kaggle in 43 minutes with both of its checks passing. Submitted on the owner's decision
 (59086151), it scored **0.616** public: +4.3 points over the previous submission, more than
 either offline split gave (+0.8 and +2.8 at the frozen weights).
+The [GLM likelihood probe](docs/glm-likelihood.md) (November 28, 2026) fits a logistic
+regression on public likelihood features of the official passages under the open-weight GLM
+5.3 and GLM 5.3 Flash models, and blends it into the 0.616 system on the half of the
+passages with the most GLM probability. Out of fold the system rises from 0.6264 to
+**0.6635** with prompts held out (+3.71 points, 95% interval [+2.70, +4.70]) and from 0.6290
+to 0.6653 with subject areas held out (+3.63, [+2.52, +4.71]). Recall of GLM 5.3 goes from
+33% to 74% and of GLM 5.3 Flash from 41% to 77%; Claude Fable 5 stays the weakest class at
+about 38%. The features were computed by other participants. The next step is to run the two
+models in a notebook of this project, check that it reproduces those features, and measure
+the time.
 The written final deadline is January 13, 2027, while live metadata previously showed
 January 14; plan for the earlier date until the host resolves the discrepancy.

@@ -3,8 +3,16 @@
 **Question.** Does the likelihood of a passage under the real GLM 5.3 and GLM 5.3 Flash
 models, added to the current best system, recover its three weakest classes?
 
+**Answer.** It recovers the two GLMs and a little of Claude Fable 5. Offline the system
+rises from 0.6264 to 0.6635 with prompts held out and from 0.6290 to 0.6653 with subject
+areas held out: +3.7 and +3.6 points, both intervals above zero. Recall of GLM 5.3 goes
+from 33% to 74% and of GLM 5.3 Flash from 41% to 77%. The [decision rule](#decision-rule) is
+met. The gain exists only offline so far: the features were computed by other participants,
+and no notebook of this project has run the two models yet. See
+[Results](#results-november-28-2026).
+
 **Why.** The current best system (¼ incumbent + ¾ [stage-2 adapters](pool-adapt.md), 0.616
-public) recalls about 31% of Claude Fable 5, 33% of GLM 5.3 and 39% of GLM 5.3 Flash. Every
+public) recalls about 33% of Claude Fable 5, 33% of GLM 5.3 and 41% of GLM 5.3 Flash. Every
 other class is at 50% or more. Both GLM models have open weights, so a passage can be scored
 by the model that may have written it. A public notebook does this and reports +1.5 public
 points on a 0.70 stack, mostly from telling the two GLMs apart (participant-reported, not
@@ -13,7 +21,7 @@ reproduced here).
 **References:**
 - the current best system: 0.6264 with prompts held out, 0.6290 with subject areas held
   out, **0.616** public (59086151);
-- its recall with prompts held out: Claude Fable 5 30.9%, GLM 5.3 33.3%, GLM 5.3 Flash 39.3%.
+- its recall with prompts held out: Claude Fable 5 32.9%, GLM 5.3 32.7%, GLM 5.3 Flash 41.3%.
 
 ## Source
 
@@ -140,3 +148,142 @@ PYTHONPATH=src .venv/bin/python -m ntl.glm_likelihood --train data/raw/train.csv
 # Eight-topic split: --split topics8, reference-topics8.json, adapted-topics8-epoch2.parquet,
 #   comparison-topics8.json
 ```
+
+## Results (November 28, 2026)
+
+The design and the code were committed (`6aaca84`) before the first fit. The two commands
+above then ran once each.
+
+Out-of-fold balanced accuracy on all 2,699 official passages. Changes are in points against
+the system, by paired prompt bootstrap (150 prompts, 10,000 resamples, seed 2026):
+
+| | Prompts held out | Subject areas held out |
+| --- | ---: | ---: |
+| System (0.616 public) | 0.6264 | 0.6290 |
+| Member alone | 0.2164 | 0.2094 |
+| **Candidate:** system + member on half of the passages | **0.6635** | **0.6653** |
+| Change | **+3.71** | **+3.63** |
+| 95% interval | [+2.70, +4.70] | [+2.52, +4.71] |
+| Passages gained / lost | 174 / 74 | 170 / 72 |
+
+### Decision
+
+**The candidate meets the rule.**
+
+| Condition | Result | Met |
+| --- | --- | --- |
+| 1. Above the system on both splits | +3.71 and +3.63 points | Yes |
+| 2. On one split, at least +0.5 points with the interval above zero | Holds on both | Yes |
+
+The candidate is the system to build a submission for. That step is not part of this
+experiment (see [Next step](#next-step)).
+
+### Also reported
+
+**The member knows the two GLMs and little else.** Forced to choose between them on their
+300 passages:
+
+| | Prompts held out | Subject areas held out |
+| --- | ---: | ---: |
+| System | 61.0% | 59.7% |
+| Member alone | 94.7% | 93.7% |
+| Candidate | 94.7% | 93.7% |
+
+On all 18 classes the member alone is right on about 21% of passages: 73% of GLM 5.3, 71% of
+GLM 5.3 Flash, about 30% of Claude Fable 5 and of the two newer Gemini Flash models, and
+about 20% or less of every other class.
+
+**Recall by class:**
+
+| Class | Prompts held out: system | Candidate | Subject areas held out: system | Candidate |
+| --- | ---: | ---: | ---: | ---: |
+| GPT-5.5 | 60.0% | 60.7% | 62.7% | 60.0% |
+| GPT-5.6 Luna | 59.3% | 59.3% | 58.7% | 58.0% |
+| GPT-5.6 Sol | 50.7% | 52.7% | 56.0% | 56.7% |
+| GPT-5.6 Terra | 61.3% | 61.3% | 58.0% | 58.0% |
+| GPT-6 Astra | 83.3% | 82.0% | 84.0% | 82.7% |
+| Gemini 3.1 Pro | 87.3% | 86.7% | 86.0% | 86.0% |
+| Gemini 3.6 Flash | 69.3% | 69.3% | 75.3% | 75.3% |
+| Gemini 3.7 Flash | 52.7% | 52.0% | 52.0% | 51.3% |
+| Gemini 3.8 Flash | 60.0% | 60.7% | 62.0% | 62.7% |
+| Claude Fable 5 | 32.9% | 38.9% | 30.9% | 37.6% |
+| Claude Opus 4.6 | 78.7% | 75.3% | 80.0% | 78.0% |
+| Claude Opus 4.8 | 65.3% | 60.7% | 66.7% | 64.7% |
+| Claude Opus 5 | 86.0% | 82.7% | 82.7% | 82.0% |
+| Claude Sonnet 5 | 73.3% | 69.3% | 68.7% | 72.7% |
+| Qwen3.8 Max | 78.0% | 75.3% | 80.0% | 76.7% |
+| **GLM 5.3** | 32.7% | **74.0%** | 34.7% | **69.3%** |
+| **GLM 5.3 Flash** | 41.3% | **77.3%** | 40.0% | **72.7%** |
+| Kimi K3 | 55.3% | 56.0% | 54.0% | 53.3% |
+
+- **The two GLMs gain 36 to 41 points of recall on the prompt folds** and 33 to 35 on the
+  eight-topic split. They are no longer among the weak classes.
+- **Claude Fable 5 gains 6 to 7 points and stays the weakest class** (about 38%).
+- **The Claude models and Qwen3.8 Max pay for it.** With prompts held out the four other
+  Claude models lose 3 to 5 points each and Qwen3.8 Max 3. These are the classes the system
+  confuses with the GLMs: the four Claude models are 510 of the 1,350 selected passages.
+- **The selected half holds nearly every passage that matters:** all 300 GLM passages and
+  148 of the 149 Claude Fable 5 passages, on both splits.
+
+**By fold:**
+
+| | 0 | 1 | 2 | 3 | 4 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Prompt folds: system | .624 | .604 | .663 | .614 | .628 |
+| Prompt folds: candidate | .657 | .648 | .700 | .636 | .676 |
+| Topic folds: system | .625 | .646 | .620 | .631 | .633 |
+| Topic folds: candidate | .659 | .677 | .644 | .668 | .687 |
+
+The candidate is above the system in all ten folds.
+
+**`W`.** Every prompt fold chose 1. Four topic folds chose 1 and one chose ½. On all rows:
+
+| `W` | 0 | ¼ | ½ | 1 | 1½ | 2 | 3 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Prompts held out | 0.6264 | 0.6531 | 0.6598 | **0.6635** | 0.6601 | 0.6476 | 0.6164 |
+| Subject areas held out | 0.6290 | 0.6572 | 0.6672 | **0.6687** | 0.6594 | 0.6494 | 0.6290 |
+
+**Other selections** (each with its own cross-fitted `W`):
+
+| Selected by probability of | Share | Prompts held out | Subject areas held out |
+| --- | ---: | ---: | ---: |
+| The two GLMs | 15% | 0.6639 | 0.6653 |
+| The two GLMs | 30% | 0.6657 | 0.6735 |
+| **The two GLMs (the candidate)** | **50%** | **0.6635** | **0.6653** |
+| The two GLMs | 100% | 0.6550 | 0.6627 |
+| The two GLMs and Claude Fable 5 | 50% | 0.6624 | 0.6627 |
+
+- **From 15% to 50% the result barely moves.** The top 15% already holds three quarters of
+  the GLM passages (229 of 300 with prompts held out), and the top 30% holds 294.
+- **Blending on every passage is slightly worse** than on half of them.
+- **Adding Claude Fable 5 to the selecting classes does not help.**
+- These rows decide nothing. The candidate stays at 50%. They show that a notebook short of
+  time could score fewer passages without an expected loss.
+
+**The earlier prefix** (an empty user turn and `Reasoning Effort: Max`): 0.6531 and 0.6524,
+that is +2.67 points ([+1.59, +3.72]) and +2.34 ([+1.37, +3.30]). Its member separates the
+two GLMs on 88.3% and 87.0% of their passages. The prefix that states a request is about one
+point better here, as its authors report.
+
+### Reading
+
+- **The gain is one piece of information the system did not have.** The system tells the
+  two GLMs apart on 6 passages in 10; the member does on 19 in 20.
+- **The offline number is an upper estimate of what a submission would gain.** The public
+  authors measured +3 points out of fold with their first version and +0.7 on the
+  leaderboard; they traced part of the difference to runs that ran out of time and dropped
+  the stage. Their later version, which keeps the stage and uses the request prefix, gained
+  +1.5 public points over a stack that already carried the first version.
+- **Everything here rests on feature tables this project did not compute.** A submission
+  needs the same features for the test passages, from the same models, binary and prefix.
+  Whether this project's notebook reproduces the public tables is the first thing to check.
+
+## Next step
+
+Run the two models inside a private offline notebook on a sample of official passages:
+1. check that the computed features equal the public tables;
+2. measure the time per passage on Kaggle's two T4s with Internet off.
+
+Only then build the submission notebook: the current system, then the likelihood stage on
+the half of the test with the most GLM probability, with the member and `W` frozen on all
+official passages.
