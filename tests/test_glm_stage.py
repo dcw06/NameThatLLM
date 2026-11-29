@@ -113,9 +113,12 @@ def test_the_frozen_member_is_the_fitted_one(frozen):
     fitted = glm_likelihood_check.fit_member(gl.feature_matrix(public["flash"], public["glm53"]), truth)
     frozen_scores = glm_stage.member_log_probabilities(recipe, public["flash"], public["glm53"])
     assert np.allclose(frozen_scores, fitted.predict_log_proba(gl.feature_matrix(public["flash"], public["glm53"])))
-    recorded = glm_stage.recorded_probabilities(recipe)
-    assert recorded.index.tolist() == frozen["official"]["id"].tolist()
+    ids = frozen["official"]["id"].to_numpy()
+    recorded = glm_stage.recorded_probabilities(recipe, ids)
+    assert recorded.index.tolist() == ids.tolist() and "ids" not in recipe["recorded"]
     assert np.abs(recorded.to_numpy() - np.exp(frozen_scores)).max() < 1e-3
+    with pytest.raises(ValueError, match="other official passages"):
+        glm_stage.recorded_probabilities(recipe, ids[::-1])
     with pytest.raises(ValueError, match="not finite"):
         glm_stage.member_log_probabilities(recipe, public["flash"] * np.inf, public["glm53"])
     with pytest.raises(ValueError, match="Not a frozen GLM likelihood recipe"):
@@ -166,10 +169,11 @@ def test_reproduction_compares_with_the_recorded_member(frozen):
     sources = frozen["official"]["id"].tolist()[::-1]         # test row i copies official passage n - 1 - i
     rows = np.array([3, 0, 7])
     copies = len(sources) - 1 - rows
-    report = glm_stage.reproduce(recipe, rows, public["flash"][copies], public["glm53"][copies], sources)
+    ids = frozen["official"]["id"].to_numpy()
+    report = glm_stage.reproduce(recipe, rows, public["flash"][copies], public["glm53"][copies], sources, ids)
     assert report["reproduced"] and report["argmax_agreement"] == 1.0 and report["mean_abs_difference"] < 1e-3
     assert report["rows"] == report["distinct_passages"] == 3
-    report = glm_stage.reproduce(recipe, rows, public["flash"][rows], public["glm53"][rows], sources)
+    report = glm_stage.reproduce(recipe, rows, public["flash"][rows], public["glm53"][rows], sources, ids)
     assert not report["reproduced"]
 
 
@@ -245,7 +249,8 @@ def test_the_stage_command_writes_the_submission_and_checks_its_features(frozen,
                  "--recipe", str(path / "recipe.json"), "--pipeline", str(directory / "run_pipeline.py"),
                  "--bin", str(directory), "--flash-segments", "*.gguf", "--glm53-segments", "*.gguf",
                  "--costs", str(tmp_path / "costs.json"), "--deadline", str(time.time() + 600),
-                 "--sources", str(tmp_path / "sources.csv"), "--work", str(tmp_path / "work"),
+                 "--sources", str(tmp_path / "sources.csv"), "--train", str(path / "train.csv"),
+                 "--work", str(tmp_path / "work"),
                  "--output-dir", str(tmp_path / "out"), "--submission", str(tmp_path / "submission.parquet")]
     assert glm_stage.main(arguments) == 0
     stage = json.loads((tmp_path / "out" / "stage.json").read_text())

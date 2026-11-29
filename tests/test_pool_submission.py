@@ -201,3 +201,100 @@ def test_stage_two_recipes_without_their_stage_one_recipe_or_check_are_refused(t
     with pytest.raises(ValueError, match="owner/slug/version"):
         build("f", tmp_path / "ok" / "unpinned.json", start_recipe=start)
     assert not any((tmp_path / name).exists() for name in "abcdef")
+
+
+def glm_inputs(directory: Path, mix: Path, monkeypatch, **changes) -> dict:
+    """A frozen GLM likelihood recipe for this mix, a payload with the pinned hash, and costs."""
+    import io
+    import tarfile
+
+    pins = helper.GLM_PINS
+    recipe = {"kind": "glm-likelihood-recipe", "weight": 1.0, "cover": 0.5, "select": ["glm-5.3", "glm-5.3-flash"],
+              "settings": {key.lower(): pins["SETTINGS"][key] for key in (
+                  "PREFIX", "USER_TEMPLATE", "MAX_TEXT_TOKENS", "SEQ_BATCH")},
+              "validation": {"mix_recipe_sha256": hashlib.sha256(mix.read_bytes()).hexdigest()}, **changes}
+    (directory / "glm.json").write_text(json.dumps(recipe))
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+        for name in pins["PAYLOAD_FILES"]:
+            data = f"# {name}\n".encode()
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+    (directory / "payload.tar.gz").write_bytes(buffer.getvalue())
+    monkeypatch.setitem(pins, "PAYLOAD_SHA256", hashlib.sha256(buffer.getvalue()).hexdigest())
+    (directory / "costs.json").write_text(json.dumps({"flash": {"fixed": 120, "per_passage": 2.0},
+                                                      "glm53": {"fixed": 520, "per_passage": 3.3}}))
+    return {"glm_recipe": directory / "glm.json", "glm_payload": directory / "payload.tar.gz",
+            "glm_costs": directory / "costs.json"}
+
+
+def test_a_glm_recipe_adds_the_likelihood_stage_after_the_mix(tmp_path, monkeypatch):
+    current, specialist, mix, start = adapted_recipes(tmp_path / "recipes")
+    glm = glm_inputs(tmp_path / "recipes", mix, monkeypatch)
+    helper.build("example_user", tmp_path / "bundle", current, specialist, mix, styledistance_kernel=STYLE_KERNEL,
+                 start_recipe=start, slug="glm-submission", title="GLM submission", **glm)
+    pins = helper.GLM_PINS
+    metadata = json.loads((tmp_path / "bundle" / "kernel-metadata.json").read_text())
+    assert metadata["is_private"] and metadata["enable_internet"] is False
+    assert metadata["kernel_sources"][-3:] == [ADAPT_KERNEL, POOL_KERNEL, pins["BINARY_KERNEL"]]
+    assert metadata["dataset_sources"] == pins["SEGMENT_DATASETS"]
+    manifest = json.loads((tmp_path / "bundle" / "bundle-manifest.json").read_text())
+    assert manifest["glm_recipe_sha256"] == hashlib.sha256(glm["glm_recipe"].read_bytes()).hexdigest()
+    assert manifest["glm"]["binary_sha256"] == pins["BINARY_SHA256"] and manifest["glm"]["weight"] == 1.0
+    assert manifest["glm"]["costs"]["glm53"] == {"fixed": 520, "per_passage": 3.3}
+    assert {"ntl/glm_stage.py", "ntl/glm_likelihood.py", "ntl/glm_likelihood_check.py"} <= set(manifest["embedded_modules"])
+    cells = code(tmp_path / "bundle")
+    source = "\n".join(cells)
+    assert cells[0].startswith("import time\nNOTEBOOK_STARTED = time.time()\n")
+    assert "GLM_RECIPE_PATH = '/kaggle/working/glm-recipe.json'" in source and manifest["glm_recipe_sha256"] in source
+    setup = next(cell for cell in cells if "def glm_stage(test, directory, submission):" in cell)
+    assert f"GLM_BINARY_SHA256 = {pins['BINARY_SHA256']!r}" in setup and "file_sha256(path) == GLM_BINARY_SHA256" in setup
+    assert "assert hashlib.sha256(raw).hexdigest() == GLM_PAYLOAD_SHA256" in setup
+    assert "GLM_DEADLINE = NOTEBOOK_STARTED + GLM_DEADLINE_HOURS * 3600" in setup and "GLM_DEADLINE_HOURS = 8.0" in setup
+    assert f"GLM_REHEARSAL_PASSAGES = {helper.GLM_REHEARSAL_PASSAGES}" in setup
+    assert '[RUNTIME_PYTHON, "-m", "ntl.glm_stage", *arguments], check=True, env=GLM_ENV' in setup
+    # Only a rehearsal limits the passages and checks its features against the recipe's.
+    assert 'arguments += ["--limit", str(GLM_REHEARSAL_PASSAGES), "--sources", str(sources), "--train", TRAIN]' in setup
+    # The stage follows the mix, for the test and for the rehearsal alike, and is set up before.
+    scoring = source[source.index("def score_and_mix"):source.index("# The incumbent is refit on every official row")]
+    assert scoring.rstrip().endswith('"--recipe", MIX_RECIPE_PATH, "--output", submission])\n'
+                                     '    glm_stage(test, directory, submission)')
+    assert cells.index(setup) < next(index for index, cell in enumerate(cells) if "def score_and_mix" in cell)
+    assert (tmp_path / "bundle" / "main.ipynb").stat().st_size < 700_000
+    # Without a GLM recipe nothing of the stage is in the notebook.
+    helper.build("example_user", tmp_path / "plain", current, specialist, mix, styledistance_kernel=STYLE_KERNEL,
+                 start_recipe=start)
+    plain = "\n".join(code(tmp_path / "plain"))
+    assert "glm" not in plain.split("SOURCE_JSON", 1)[0].lower() and "glm_stage(" not in plain
+    assert json.loads((tmp_path / "plain" / "kernel-metadata.json").read_text())["dataset_sources"] == []
+
+
+def test_a_glm_recipe_of_another_system_or_without_its_inputs_is_refused(tmp_path, monkeypatch):
+    current, specialist, mix, start = adapted_recipes(tmp_path / "recipes")
+    glm = glm_inputs(tmp_path / "recipes", mix, monkeypatch)
+
+    def build(name, **options):
+        return helper.build("example_user", tmp_path / name, current, specialist, mix,
+                            styledistance_kernel=STYLE_KERNEL, start_recipe=start, **options)
+
+    with pytest.raises(ValueError, match="needs the public payload and the measured costs"):
+        build("a", glm_recipe=glm["glm_recipe"])
+    with pytest.raises(ValueError, match="Only a GLM likelihood recipe takes"):
+        build("b", glm_costs=glm["glm_costs"])
+    (tmp_path / "recipes" / "costs.json").write_text(json.dumps({"flash": {"fixed": 1, "per_passage": 0}}))
+    with pytest.raises(ValueError, match="fixed and per_passage seconds"):
+        build("c", **glm)
+    glm = glm_inputs(tmp_path / "recipes", mix, monkeypatch)
+    (tmp_path / "recipes" / "payload.tar.gz").write_bytes(b"other bytes")
+    with pytest.raises(ValueError, match="not the pinned one"):
+        build("d", **glm)
+    recipe = json.loads(glm["glm_recipe"].read_text())
+    for name, changed, message in (
+            ("e", dict(recipe, validation={"mix_recipe_sha256": "0" * 64}), "frozen for a different system"),
+            ("f", dict(recipe, weight=0.0), "gives the member some weight"),
+            ("g", dict(recipe, settings=dict(recipe["settings"], max_text_tokens=320)), "other pipeline settings")):
+        glm = glm_inputs(tmp_path / "recipes", mix, monkeypatch)
+        glm["glm_recipe"].write_text(json.dumps(changed))
+        with pytest.raises(ValueError, match=message):
+            build(name, **glm)

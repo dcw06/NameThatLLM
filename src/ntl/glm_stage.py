@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import math
 import subprocess
 import sys
 import time
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -45,6 +47,11 @@ MIN_PASSAGES = 50
 BUDGET_EXCEEDED = 3
 
 
+def ordered_ids_sha256(ids) -> str:
+    """Identity of a list of ids in its order."""
+    return hashlib.sha256("\n".join(map(str, ids)).encode()).hexdigest()
+
+
 def freeze_recipe(official: pd.DataFrame, public: dict[str, np.ndarray], comparison: dict, mix_recipe: dict,
                   tables: dict, validation: dict) -> dict:
     """The stage as it will run: the member fit on every official passage, the weight that is
@@ -52,7 +59,8 @@ def freeze_recipe(official: pd.DataFrame, public: dict[str, np.ndarray], compari
 
     `comparison` is the report of ntl.glm_likelihood on the split that chooses the weight. It
     must be for these feature tables and this system. The member's probabilities for the
-    official passages are kept, rounded to float16, so a notebook can check its own features.
+    official passages are kept in the order of `official`, rounded to float16, so a notebook
+    can check its own features.
     """
     if (comparison["feature_tables"] != tables or comparison["mix_recipe_sha256"] != validation["mix_recipe_sha256"]
             or comparison["system_weight"] != mix_recipe["weight"] or comparison["features"] != gl.feature_names()
@@ -73,8 +81,9 @@ def freeze_recipe(official: pd.DataFrame, public: dict[str, np.ndarray], compari
                        "coefficients": regression.coef_.tolist(), "intercept": regression.intercept_.tolist()},
             "settings": {"prefix": PREFIX, "user_template": USER_TEMPLATE, "max_text_tokens": MAX_TEXT_TOKENS,
                          "seq_batch": SEQ_BATCH},
-            "recorded": {"ids": official["id"].tolist(), "dtype": "float16",
-                         "probabilities": base64.b64encode(recorded.tobytes()).decode()},
+            "recorded": {"ids_sha256": ordered_ids_sha256(official["id"]), "rows": len(official),
+                         "dtype": "float16", "encoding": "zlib+base64",
+                         "probabilities": base64.b64encode(zlib.compress(recorded.tobytes(), 9)).decode()},
             "feature_tables": tables, "train_fingerprint": fingerprint_frame(official), "validation": validation}
 
 
@@ -98,12 +107,15 @@ def member_log_probabilities(recipe: dict, flash: np.ndarray, glm53: np.ndarray)
     return scores - np.log(np.exp(scores).sum(axis=1, keepdims=True))
 
 
-def recorded_probabilities(recipe: dict) -> pd.DataFrame:
-    """The member's probabilities for the official passages, as frozen: one row per id."""
+def recorded_probabilities(recipe: dict, official_ids: np.ndarray) -> pd.DataFrame:
+    """The member's probabilities for the official passages, as frozen: one row per id. The
+    recipe holds them in the order of the official ids, which it pins by hash."""
     recorded = _checked(recipe)["recorded"]
-    values = np.frombuffer(base64.b64decode(recorded["probabilities"]), dtype=recorded["dtype"])
-    return pd.DataFrame(values.reshape(len(recorded["ids"]), len(LABELS)).astype(np.float64),
-                        index=pd.Index(recorded["ids"], name="id"), columns=list(LABELS))
+    if len(official_ids) != recorded["rows"] or ordered_ids_sha256(official_ids) != recorded["ids_sha256"]:
+        raise ValueError("The recorded probabilities are for other official passages")
+    values = np.frombuffer(zlib.decompress(base64.b64decode(recorded["probabilities"])), dtype=recorded["dtype"])
+    return pd.DataFrame(values.reshape(recorded["rows"], len(LABELS)).astype(np.float64),
+                        index=pd.Index(official_ids, name="id"), columns=list(LABELS))
 
 
 def priority(system: np.ndarray, recipe: dict) -> np.ndarray:
@@ -159,11 +171,12 @@ def blend(test: pd.DataFrame, system: np.ndarray, recipe: dict, rows: np.ndarray
     return submission, profile
 
 
-def reproduce(recipe: dict, rows: np.ndarray, flash: np.ndarray, glm53: np.ndarray, source_ids: list[str]) -> dict:
+def reproduce(recipe: dict, rows: np.ndarray, flash: np.ndarray, glm53: np.ndarray, source_ids: list[str],
+              official_ids: np.ndarray) -> dict:
     """Compare what the member says from features computed here with what it said from the
     public tables. `source_ids` names, for every test row, the official passage it copies."""
     fresh = np.exp(member_log_probabilities(recipe, flash, glm53))
-    expected = recorded_probabilities(recipe).loc[[source_ids[row] for row in rows]].to_numpy()
+    expected = recorded_probabilities(recipe, official_ids).loc[[source_ids[row] for row in rows]].to_numpy()
     difference = np.abs(fresh - expected)
     report = {"rows": len(rows), "distinct_passages": len({source_ids[row] for row in rows}),
               "argmax_agreement": float((fresh.argmax(axis=1) == expected.argmax(axis=1)).mean()),
@@ -254,6 +267,7 @@ def main(argv: list[str] | None = None) -> int:
     stage.add_argument("--deadline", type=float, required=True, help="time.time() by which the models must be done")
     stage.add_argument("--limit", type=int, help="score at most this many passages (a rehearsal)")
     stage.add_argument("--sources", type=Path, help="CSV of id, source_id: check the features against the recipe's")
+    stage.add_argument("--train", type=Path, help="with --sources: the official passages the sources name")
     stage.add_argument("--work", type=Path, required=True)
     stage.add_argument("--output-dir", type=Path, required=True)
     stage.add_argument("--submission", type=Path, required=True)
@@ -292,9 +306,10 @@ def main(argv: list[str] | None = None) -> int:
     flash, glm53 = (features[model] for model in gl.MODELS) if features else (np.empty((0, len(gl.FEATURES))),) * 2
     if args.sources is not None and len(rows):
         sources = pd.read_csv(args.sources, dtype=str, keep_default_na=False)
-        if sources["id"].tolist() != ids:
-            raise ValueError("The sources file is not for this test file")
-        result["reproduction"] = reproduce(recipe, rows, flash, glm53, sources["source_id"].tolist())
+        if args.train is None or sources["id"].tolist() != ids:
+            raise ValueError("Checking the features needs the official passages and the sources of this test file")
+        result["reproduction"] = reproduce(recipe, rows, flash, glm53, sources["source_id"].tolist(),
+                                           read_train(args.train)["id"].to_numpy())
     _, profile = blend(test, system, recipe, rows, flash, glm53, args.submission)
     result.update(profile=profile, mass_of_last_scored=float(system[rows[-1]][[LABELS.index(name) for name in
                                                                               recipe["select"]]].sum()) if len(rows) else None)

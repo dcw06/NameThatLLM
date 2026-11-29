@@ -5,6 +5,7 @@ never push or submit."""
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import re
@@ -16,6 +17,12 @@ SUBMISSION_SLUG = "name-that-llm-pool-mix-submission"
 STYLEDISTANCE_KERNEL = "daichongwei06/name-that-llm-styledistance-model-input/1"
 REHEARSAL_ROWS = 4000
 REHEARSAL_BELOW_ROWS = 1000
+# The GLM likelihood stage (docs/glm-likelihood.md). The rehearsal scores this many passages
+# under the two GLM models; all work of the stage ends this many hours after the notebook starts.
+GLM_REHEARSAL_PASSAGES = 400
+GLM_DEADLINE_HOURS = 8.0
+# What the stage runs is pinned where the check notebook pins it.
+GLM_PINS = runpy.run_path(str(ROOT / "scripts" / "prepare_glm_likelihood_check.py"))
 
 
 CHECKPOINT_DISCOVERY = '''\
@@ -75,6 +82,83 @@ RECORDED_SCORES = str(Path(START_DIR).parent / f"official-step{START['step']:06d
 if file_sha256(RECORDED_SCORES) != START_RECIPE["official_scores_sha256"]:
     raise RuntimeError("The recorded official scores are not the ones the stage-1 recipe pins")
 print("Pinned stage-2 fit:", CHECKPOINT_DIR, "| started from", START_DIR, "at step", START["step"])
+'''
+
+
+# The GLM likelihood stage: public binary, scripts and model segments, each pinned.
+GLM_SETUP = '''\
+import base64
+import glob
+import io
+import shutil
+import tarfile
+GLM_RECIPE = json.loads(GLM_RECIPE_JSON)
+GLM_DEADLINE = NOTEBOOK_STARTED + GLM_DEADLINE_HOURS * 3600
+
+# The public pipeline scripts, exactly the bytes of the public notebook's payload.
+raw = base64.b64decode(GLM_PAYLOAD)
+assert hashlib.sha256(raw).hexdigest() == GLM_PAYLOAD_SHA256
+GLM_SCRIPTS = Path("/kaggle/temp/glm-scripts")
+GLM_SCRIPTS.mkdir(parents=True, exist_ok=True)
+with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as archive:
+    for name in GLM_PAYLOAD_FILES:
+        (GLM_SCRIPTS / name).write_bytes(archive.extractfile(name).read())
+
+# The public binary, exactly the pinned build, with the CUDA 13 runtime it ships next to it.
+binaries = [path for path in sorted(glob.glob("/kaggle/input/**/ntl-bin/ntl-segrun", recursive=True))
+            if file_sha256(path) == GLM_BINARY_SHA256 and (Path(path).parent / "lib" / "libcublasLt.so.13").is_file()]
+if not binaries:
+    raise RuntimeError("Attach the output of the public notebook that holds the pinned ntl-segrun")
+GLM_BIN = Path("/kaggle/temp/glm-bin")
+GLM_BIN.mkdir(parents=True, exist_ok=True)
+shutil.copy(binaries[0], GLM_BIN / "ntl-segrun")
+os.chmod(GLM_BIN / "ntl-segrun", 0o755)
+GLM_ENV = dict(RUNTIME_ENV, LD_LIBRARY_PATH=str(Path(binaries[0]).parent / "lib") + ":" + os.environ.get("LD_LIBRARY_PATH", ""))
+
+# One folder of links per model: the same segment may be mounted from more than one place.
+GLM_SEGMENT_DIRS = {}
+for tag, (pattern, count) in GLM_SEGMENTS.items():
+    found = {}
+    for path in sorted(glob.glob("/kaggle/input/**/" + pattern, recursive=True)):
+        found.setdefault(os.path.basename(path), path)
+    if len(found) != count:
+        raise RuntimeError(f"Expected {count} {tag} segments; found {len(found)}")
+    GLM_SEGMENT_DIRS[tag] = Path(f"/kaggle/temp/glm-segments-{tag}")
+    GLM_SEGMENT_DIRS[tag].mkdir(parents=True, exist_ok=True)
+    for name, path in found.items():
+        if not (GLM_SEGMENT_DIRS[tag] / name).exists():
+            (GLM_SEGMENT_DIRS[tag] / name).symlink_to(path)
+GLM_COSTS_PATH = "/kaggle/working/glm-costs.json"
+Path(GLM_COSTS_PATH).write_text(json.dumps(GLM_COSTS))
+print("GLM stage: weight", GLM_RECIPE["weight"], "on the", GLM_RECIPE["cover"], "share with the most probability of",
+      GLM_RECIPE["select"], "| binary", binaries[0])
+
+def glm_stage(test, directory, submission):
+    """Score the passages with the most GLM probability under both GLM models and rewrite the
+    submission. A rehearsal directory holds sources.csv: there fewer passages are scored and
+    the features are checked against the member's recorded probabilities."""
+    directory = Path(directory)
+    sources = directory / "sources.csv"
+    name = "rehearsal" if sources.is_file() else "test"
+    shutil.copy(submission, directory / "system_submission.parquet")
+    arguments = ["stage", "--test", test, "--incumbent", str(directory / "incumbent_probabilities.parquet"),
+                 "--adapters", str(directory / "pool_probabilities.parquet"), "--mix-recipe", MIX_RECIPE_PATH,
+                 "--recipe", GLM_RECIPE_PATH, "--pipeline", str(GLM_SCRIPTS / "run_pipeline.py"), "--bin", str(GLM_BIN),
+                 "--flash-segments", str(GLM_SEGMENT_DIRS["flash"] / "*.gguf"),
+                 "--glm53-segments", str(GLM_SEGMENT_DIRS["glm53"] / "*.gguf"), "--costs", GLM_COSTS_PATH,
+                 "--deadline", repr(GLM_DEADLINE), "--work", f"/kaggle/temp/glm-work-{name}",
+                 "--output-dir", f"/kaggle/working/glm-stage/{name}", "--submission", submission]
+    if sources.is_file():
+        arguments += ["--limit", str(GLM_REHEARSAL_PASSAGES), "--sources", str(sources), "--train", TRAIN]
+    subprocess.run([RUNTIME_PYTHON, "-m", "ntl.glm_stage", *arguments], check=True, env=GLM_ENV)
+'''
+
+# Where the mix ends in score_and_mix: with a GLM recipe the stage follows it.
+MIX_END = '''\
+                                    "--recipe", MIX_RECIPE_PATH, "--output", submission])
+'''
+GLM_CALL = '''\
+    glm_stage(test, directory, submission)
 '''
 
 
@@ -203,11 +287,14 @@ def _embedded(name: str, text: str) -> str:
 def build(username: str, output_dir: str | Path, current_recipe: str | Path, specialist_recipe: str | Path,
           mix_recipe: str | Path, *, styledistance_kernel: str = STYLEDISTANCE_KERNEL,
           slug: str = SUBMISSION_SLUG, title: str = "Name That LLM pool mix submission",
-          start_recipe: str | Path | None = None) -> dict:
+          start_recipe: str | Path | None = None, glm_recipe: str | Path | None = None,
+          glm_payload: str | Path | None = None, glm_costs: str | Path | None = None) -> dict:
     """GPU notebook with Internet off: refit the incumbent, score with the pinned adapters, mix.
 
     A mix recipe for a stage-2 fit also needs the frozen stage-1 recipe of the checkpoint that
-    fit started from: its recorded scores check the scoring path.
+    fit started from: its recorded scores check the scoring path. A GLM likelihood recipe adds
+    that stage after the mix; it needs the public payload and the measured costs of the two
+    models (fixed seconds and seconds per passage).
     """
     exporter = runpy.run_path(str(ROOT / "scripts" / "build_kaggle_notebooks.py"))
     helper = runpy.run_path(str(ROOT / "scripts" / "prepare_blend_submission.py"))
@@ -248,12 +335,41 @@ def build(username: str, output_dir: str | Path, current_recipe: str | Path, spe
         pool_kernels.append(helper["_pinned"](start["checkpoint"]["kernel"], "Pretraining kernel"))
     elif start_recipe is not None:
         raise ValueError("Only a stage-2 mix recipe takes a stage-1 recipe")
+    glm = None
+    if glm_recipe is not None:
+        texts["glm"] = Path(glm_recipe).read_text(encoding="utf-8")
+        glm = json.loads(texts["glm"])
+        if glm.get("kind") != "glm-likelihood-recipe" or not glm.get("weight", 0) > 0:
+            raise ValueError("Expected a frozen GLM likelihood recipe that gives the member some weight")
+        if glm["validation"]["mix_recipe_sha256"] != hashlib.sha256(texts["mix"].encode()).hexdigest():
+            raise ValueError("The GLM likelihood recipe was frozen for a different system")
+        if glm_payload is None or glm_costs is None:
+            raise ValueError("The GLM likelihood stage needs the public payload and the measured costs")
+        payload = Path(glm_payload).read_bytes()
+        if hashlib.sha256(payload).hexdigest() != GLM_PINS["PAYLOAD_SHA256"]:
+            raise ValueError("The payload is not the pinned one of the public notebook")
+        costs = json.loads(Path(glm_costs).read_text(encoding="utf-8"))
+        if set(costs) != {"flash", "glm53"} or any(
+                set(cost) != {"fixed", "per_passage"} or min(cost.values()) < 0 or cost["per_passage"] <= 0
+                for cost in costs.values()):
+            raise ValueError("The costs must give fixed and per_passage seconds for flash and glm53")
+        settings = GLM_PINS["SETTINGS"]
+        if any(glm["settings"][key.lower()] != settings[key] for key in (
+                "PREFIX", "USER_TEMPLATE", "MAX_TEXT_TOKENS", "SEQ_BATCH")):
+            raise ValueError("The GLM likelihood recipe was frozen with other pipeline settings")
+        glm_settings = {"GLM_PAYLOAD_SHA256": GLM_PINS["PAYLOAD_SHA256"],
+                        "GLM_PAYLOAD_FILES": list(GLM_PINS["PAYLOAD_FILES"]),
+                        "GLM_BINARY_SHA256": GLM_PINS["BINARY_SHA256"], "GLM_SEGMENTS": settings["SEGMENTS"],
+                        "GLM_COSTS": costs, "GLM_REHEARSAL_PASSAGES": GLM_REHEARSAL_PASSAGES,
+                        "GLM_DEADLINE_HOURS": GLM_DEADLINE_HOURS, "GLM_PAYLOAD": base64.b64encode(payload).decode()}
+    elif glm_payload is not None or glm_costs is not None:
+        raise ValueError("Only a GLM likelihood recipe takes a payload and costs")
     sources = exporter["package_sources"]()
     if "ntl/pool_submit.py" not in sources:
         raise ValueError("The pool submission module must exist before export")
     # Kaggle rejects a notebook that embeds the whole package: keep what these commands import.
     needed = {}
-    for module in ("ensemble", "claude_glm", "pool_submit"):
+    for module in ("ensemble", "claude_glm", "pool_submit") + (("glm_stage",) if glm else ()):
         needed.update(pool_helper["needed_sources"](sources, module))
     dependencies = exporter["dependency_cell"](neural=True)
     original = 'RUNTIME_DIR = Path("/kaggle/working/ntl_env")'
@@ -279,6 +395,17 @@ def build(username: str, output_dir: str | Path, current_recipe: str | Path, spe
         closing = '''\
         `rehearsal.json` records the 4,000-row
         scoring time, and `reproduction.json` the check against the recorded official scores.'''
+    fit_and_predict = FIT_AND_PREDICT
+    if glm:
+        if fit_and_predict.count(MIX_END) != 1:
+            raise ValueError("The scoring cell changed; review where the GLM stage follows the mix")
+        fit_and_predict = fit_and_predict.replace(MIX_END, MIX_END + GLM_CALL)
+        closing += f'''
+        The GLM likelihood stage then scores the {glm["cover"]:.0%} of the test with the most
+        probability of GLM 5.3 or GLM 5.3 Flash under the two open-weight GLM models, with
+        other participants' public binary, scripts and model segments, and adds a frozen
+        logistic regression on those likelihoods at weight {glm["weight"]}. `glm-stage/` holds
+        its report, feature tables and logs.'''
     cell = exporter["cell"]
     cells = [
         cell("markdown", f'''\
@@ -295,7 +422,8 @@ def build(username: str, output_dir: str | Path, current_recipe: str | Path, spe
         submission is `(1 - v) * incumbent + v * adapters` on class probabilities, with
         `v = {mix["weight"]}` frozen beforehand on every official passage.
         '''),
-        cell("code", exporter["bootstrap"](dict(sorted(needed.items())))),
+        cell("code", ("import time\nNOTEBOOK_STARTED = time.time()\n" if glm else "")
+             + exporter["bootstrap"](dict(sorted(needed.items())))),
         cell("code", dependencies),
         cell("code", exporter["DATA_DISCOVERY"]),
         cell("code", exporter["MODEL_DISCOVERY"]),
@@ -303,12 +431,15 @@ def build(username: str, output_dir: str | Path, current_recipe: str | Path, spe
         cell("code", _embedded("RECIPE", texts["current"]) + _embedded("SPECIALIST_RECIPE", texts["specialist"])
              + _embedded("MIX_RECIPE", texts["mix"])
              + (_embedded("START_RECIPE", texts["start"]) if adapted else "")
+             + (_embedded("GLM_RECIPE", texts["glm"]) if glm else "")
              + "print('Blend weight:', json.loads(RECIPE_JSON)['weight'],\n"
                "      '| specialist weight:', json.loads(SPECIALIST_RECIPE_JSON)['weight'],\n"
                "      '| mix weight:', json.loads(MIX_RECIPE_JSON)['weight'])\n"),
         cell("code", ADAPTED_DISCOVERY if adapted else CHECKPOINT_DISCOVERY),
+        *([cell("code", "".join(f"{name} = {value!r}\n" for name, value in glm_settings.items()) + GLM_SETUP)]
+          if glm else []),
         cell("code", helper["GPU_PROBE"]),
-        cell("code", FIT_AND_PREDICT),
+        cell("code", fit_and_predict),
         cell("code", exporter["SUBMISSION_CHECK"]),
         cell("code", REHEARSAL + (ADAPTED_CHECKS if adapted else REPRODUCTION) + REHEARSAL_END),
         cell("markdown", '''\
@@ -321,7 +452,19 @@ def build(username: str, output_dir: str | Path, current_recipe: str | Path, spe
         raise ValueError("Notebook slug must use lowercase letters, digits, and hyphens")
     kernel_sources = [specialist_helper["MODEL_KERNEL"], specialist_helper["DEPENDENCY_KERNEL"],
                       styledistance_kernel, *pool_kernels]
+    if glm:
+        kernel_sources.append(GLM_PINS["BINARY_KERNEL"])
     metadata = helper["_metadata"](username, slug, title, gpu=True, internet=False, kernel_sources=kernel_sources)
+    if glm:
+        metadata["dataset_sources"] = list(GLM_PINS["SEGMENT_DATASETS"])
+        extra_glm = {"glm_recipe_sha256": hashlib.sha256(texts["glm"].encode()).hexdigest(),
+                     "glm": {"weight": glm["weight"], "cover": glm["cover"], "select": glm["select"],
+                             "binary_sha256": GLM_PINS["BINARY_SHA256"],
+                             "payload_sha256": GLM_PINS["PAYLOAD_SHA256"], "costs": costs,
+                             "rehearsal_passages": GLM_REHEARSAL_PASSAGES, "deadline_hours": GLM_DEADLINE_HOURS},
+                     "dataset_sources": list(GLM_PINS["SEGMENT_DATASETS"])}
+    else:
+        extra_glm = {}
     pinned = ("kernel", "name", "stage", "model_sha256") if adapted else (
         "kernel", "name", "step", "total_steps", "model_sha256")
     extra = {"start_recipe_sha256": hashlib.sha256(texts["start"].encode()).hexdigest(),
@@ -330,7 +473,7 @@ def build(username: str, output_dir: str | Path, current_recipe: str | Path, spe
         "current_recipe_sha256": hashlib.sha256(texts["current"].encode()).hexdigest(),
         "specialist_recipe_sha256": hashlib.sha256(texts["specialist"].encode()).hexdigest(),
         "mix_recipe_sha256": hashlib.sha256(texts["mix"].encode()).hexdigest(),
-        "mix_weight": mix["weight"], "checkpoint": {key: checkpoint[key] for key in pinned}, **extra,
+        "mix_weight": mix["weight"], "checkpoint": {key: checkpoint[key] for key in pinned}, **extra, **extra_glm,
         "kernel_sources": kernel_sources, "embedded_modules": sorted(needed),
         "rehearsal_rows": REHEARSAL_ROWS, "rehearsal_below_rows": REHEARSAL_BELOW_ROWS})
 
@@ -344,13 +487,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--mix-recipe", type=Path, default=ROOT / "artifacts" / "pool-pretrain" / "mix-recipe.json")
     parser.add_argument("--styledistance-kernel", default=STYLEDISTANCE_KERNEL, help="owner/slug/version")
     parser.add_argument("--start-recipe", type=Path, help="stage 2: the frozen stage-1 mix recipe")
+    parser.add_argument("--glm-recipe", type=Path, help="add the GLM likelihood stage frozen in this recipe")
+    parser.add_argument("--glm-payload", type=Path, help="with --glm-recipe: the public pipeline payload")
+    parser.add_argument("--glm-costs", type=Path,
+                        help="with --glm-recipe: JSON of fixed and per_passage seconds for flash and glm53")
     parser.add_argument("--slug", default=SUBMISSION_SLUG)
     parser.add_argument("--title", default="Name That LLM pool mix submission")
     args = parser.parse_args(argv)
     try:
         result = build(args.username, args.output_dir, args.current_recipe, args.specialist_recipe,
                        args.mix_recipe, styledistance_kernel=args.styledistance_kernel, slug=args.slug,
-                       title=args.title, start_recipe=args.start_recipe)
+                       title=args.title, start_recipe=args.start_recipe, glm_recipe=args.glm_recipe,
+                       glm_payload=args.glm_payload, glm_costs=args.glm_costs)
     except (ValueError, OSError, KeyError) as exc:
         parser.error(str(exc))
     print(json.dumps(result, indent=2))
