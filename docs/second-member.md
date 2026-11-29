@@ -8,7 +8,8 @@ from another model family, improve the 0.645 system when it is mixed in?
 public score more than anything else: +14.4 points for pool pretraining and +4.3 for stage 2.
 The scored run uses about 3.9 of its 9 hours, so a second member fits.
 
-**Status.** The design below is fixed. Stage 1 has not produced a score yet.
+**Status.** The probe passed and session 1 of stage 1 is running (launched November 29,
+2026, 23:02 UTC). Stage 1 has not produced a score yet.
 
 **References:**
 - the 0.645 system (59116106): 0.6635 with prompts held out, 0.6653 with subject areas held
@@ -107,3 +108,45 @@ PYTHONPATH=src .venv/bin/python scripts/prepare_pool_pretrain.py --username daic
   --output-dir artifacts/pool_pretrain2_a
 kaggle kernels push -p artifacts/pool_pretrain2_a              # private; session 1
 ```
+
+## Probe (Kaggle T4 x2, November 29, 2026)
+
+The private notebook `daichongwei06/name-that-llm-pool-pretrain-2-probe` (version 1) ran
+21 minutes with Internet off. The snapshot it attached came from
+`daichongwei06/name-that-llm-mistral-model-input` (version 1): 13 files, 14.5 GB, three
+weight shards.
+
+**Speed and memory on one T4,** ten training steps per setting, then one micro-batch of the
+longest sampled passages (452 tokens):
+
+| Micro-batch | Gradient checkpointing | Tokens per second | Peak memory | Peak, longest batch |
+| ---: | --- | ---: | ---: | ---: |
+| 16 | on | 345 | 8.3 GiB | 8.7 GiB |
+| 8 | on | 279 | 5.7 GiB | 5.9 GiB |
+
+**Two T4s training one model** (12 optimizer steps of 32 passages, resumed after step 6):
+
+| Check | Result |
+| --- | --- |
+| Both processes, first stretch and resumed stretch | Finished cleanly, at step 12 |
+| Trainable parameters | 32,112,658 |
+| Opening token left out of the means | Token 1 (`<s>`) |
+| Largest hidden-state magnitude | 246 at a block's output, 911 inside an MLP; the guards act at 64,000 |
+| Bounded elements, NaNs, skipped steps | 0, 0, 0 |
+| Log loss on 96 official passages | 3.04 after 3 steps, 2.94 after 12 (chance: 2.89) |
+
+- **Micro-batch 16 fits:** about 6 GiB of the T4's 14.6 GiB stay free on the longest sampled
+  batch. The pass's longest passage has 512 tokens.
+- **A token costs 1.16 times what it costs on Qwen** (345 tokens per second against 400).
+  With 1.13 times the tokens, the pass needs about 29 GPU-hours, or about 17 hours on two
+  T4s at the first member's overhead. That is the estimate made before the probe.
+- **The hidden states stay small.** The first member needed the guards within its first
+  thousand steps; here the largest value is under 2% of the limit. Twelve steps do not show
+  what a long pass does.
+
+## Run: session 1 (launched November 29, 2026)
+
+The private notebook `daichongwei06/name-that-llm-pool-pretrain-2-a` (version 1) trains
+from step 0 of 6,819 and stops 9.6 hours after its start. All official passages are scored
+at steps 1,705 and 3,410, if it reaches them, and at the stop. At about 0.28 s per passage
+it should stop near step 3,700, a little over half of the pass.

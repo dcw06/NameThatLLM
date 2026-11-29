@@ -47,7 +47,8 @@ of this project: the blend's labels from them are as accurate as from the public
 Submitted with this stage, the system is the current best: **0.645** on the public
 leaderboard, +2.9 points.
 A [second member](docs/second-member.md) is being trained the same way as the adapters on
-another backbone, Mistral-7B-v0.3. Nothing is scored yet.
+another backbone, Mistral-7B-v0.3. Its probe passed and the first of two pretraining
+sessions is running (November 29, 2026); nothing is scored yet.
 
 ## Local setup
 
