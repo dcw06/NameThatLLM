@@ -116,3 +116,88 @@ def test_unpinned_inputs_and_recipes_of_another_system_are_refused(tmp_path):
     with pytest.raises(ValueError, match="different incumbent"):
         build("f", current, tmp_path / "ok" / "changed.json", mix)
     assert not any((tmp_path / name).exists() for name in "abcdef")
+
+
+ADAPT_KERNEL = "example_user/name-that-llm-pool-adapt/1"
+
+
+def adapted_recipes(directory: Path, **changes) -> tuple[Path, Path, Path, Path]:
+    """The three recipes plus a stage-2 mix recipe frozen with the stage-1 one."""
+    current, specialist, start = recipes(directory)
+    stage_one = json.loads(start.read_text())
+    mix = {**stage_one, "weight": 0.75, "start_recipe_sha256": identity(stage_one),
+           "check": {"kind": "fitted-passages", "heldout_balanced_accuracy": 0.63, "margin": 0.1,
+                     "min_balanced_accuracy": 0.73},
+           "checkpoint": {"kernel": ADAPT_KERNEL, "name": "all", "stage": 2, "model_sha256": "f" * 64, "epochs": 2,
+                          "training_rows": 2699, "start": {"name": "checkpoint-000042", "model_sha256": "e" * 64}},
+           **changes}
+    (directory / "adapted.json").write_text(json.dumps(mix))
+    return current, specialist, directory / "adapted.json", start
+
+
+def test_stage_two_notebook_pins_both_checkpoints_and_runs_both_checks(tmp_path):
+    current, specialist, mix, start = adapted_recipes(tmp_path / "recipes")
+    helper.build("example_user", tmp_path / "bundle", current, specialist, mix, styledistance_kernel=STYLE_KERNEL,
+                 start_recipe=start, slug="pool-adapt-submission", title="Pool adapt submission")
+    metadata = json.loads((tmp_path / "bundle" / "kernel-metadata.json").read_text())
+    assert metadata["id"] == "example_user/pool-adapt-submission" and metadata["is_private"]
+    assert metadata["enable_gpu"] and metadata["enable_internet"] is False
+    assert metadata["kernel_sources"][-3:] == [STYLE_KERNEL, ADAPT_KERNEL, POOL_KERNEL] and len(metadata["kernel_sources"]) == 5
+    manifest = json.loads((tmp_path / "bundle" / "bundle-manifest.json").read_text())
+    assert manifest["checkpoint"] == {"kernel": ADAPT_KERNEL, "name": "all", "stage": 2, "model_sha256": "f" * 64}
+    assert manifest["mix_weight"] == 0.75 and manifest["check"]["min_balanced_accuracy"] == 0.73
+    assert manifest["start_recipe_sha256"] == hashlib.sha256(start.read_bytes()).hexdigest()
+    assert "ntl/pool_adapt.py" in manifest["embedded_modules"]
+    cells = code(tmp_path / "bundle")
+    source = "\n".join(cells)
+    for path in (current, specialist, mix, start):
+        assert hashlib.sha256(path.read_bytes()).hexdigest() in source
+    assert "START_RECIPE_PATH = '/kaggle/working/start-recipe.json'" in source
+    # Both checkpoints are found by name and checked by hash; the recorded scores are stage 1's.
+    discovery = next(cell for cell in cells if "def attached(pinned):" in cell)
+    assert "CHECKPOINT_DIR = str(attached(PINNED))" in discovery and "START_DIR = str(attached(START))" in discovery
+    assert 'START_RECIPE["official_scores_sha256"]' in discovery and 'pinned["model_sha256"]' in discovery
+    assert (tmp_path / "bundle" / "main.ipynb").stat().st_size < 600_000
+    # The test is scored with the stage-2 fit only.
+    scoring = source[source.index("def score_and_mix"):source.index('run_runtime("ntl.ensemble"')]
+    assert '"--checkpoint", CHECKPOINT_DIR' in scoring and "START_DIR" not in scoring
+    # Visible run only: the fit must know its passages, and the path must reproduce stage 1.
+    rehearsal = cells[-1]
+    guarded = rehearsal[rehearsal.index(f"if len(test_rows) < {helper.REHEARSAL_BELOW_ROWS}:"):]
+    order = [guarded.index(marker) for marker in (
+        "score_and_mix(str(rehearsal_path), rehearsal_dir", '"ntl.pool_submit", ["fitted"',
+        '"--checkpoint", START_DIR, "--recipe", START_RECIPE_PATH', '"ntl.pool_submit", ["reproduce"',
+        '"--recorded", RECORDED_SCORES, "--recipe", START_RECIPE_PATH')]
+    assert order == sorted(order)
+    assert '"--recipe", MIX_RECIPE_PATH, "--output", "/kaggle/working/fitted.json"' in guarded
+    assert guarded.count('["reproduce"') == 1 and rehearsal.rstrip().endswith("print(json.dumps(REHEARSAL, indent=2))")
+
+
+def test_stage_two_recipes_without_their_stage_one_recipe_or_check_are_refused(tmp_path):
+    current, specialist, mix, start = adapted_recipes(tmp_path / "ok")
+
+    def build(name, mix_path, **options):
+        return helper.build("example_user", tmp_path / name, current, specialist, mix_path,
+                            styledistance_kernel=STYLE_KERNEL, **options)
+
+    with pytest.raises(ValueError, match="needs the stage-1 recipe"):
+        build("a", mix)
+    with pytest.raises(ValueError, match="Only a stage-2 mix recipe"):
+        build("b", start, start_recipe=start)
+    stage_one = json.loads(start.read_text())
+    (tmp_path / "ok" / "other-start.json").write_text(json.dumps(dict(stage_one, weight=0.25)))
+    with pytest.raises(ValueError, match="not the one the stage-2 recipe was frozen with"):
+        build("c", mix, start_recipe=tmp_path / "ok" / "other-start.json")
+    recipe = json.loads(mix.read_text())
+    moved = dict(recipe, checkpoint=dict(recipe["checkpoint"], start={"model_sha256": "1" * 64}))
+    (tmp_path / "ok" / "moved.json").write_text(json.dumps(moved))
+    with pytest.raises(ValueError, match="not the one the stage-2 recipe was frozen with"):
+        build("d", tmp_path / "ok" / "moved.json", start_recipe=start)
+    (tmp_path / "ok" / "unchecked.json").write_text(json.dumps({k: v for k, v in recipe.items() if k != "check"}))
+    with pytest.raises(ValueError, match="fitted-passages check"):
+        build("e", tmp_path / "ok" / "unchecked.json", start_recipe=start)
+    unpinned = dict(recipe, checkpoint=dict(recipe["checkpoint"], kernel="example_user/name-that-llm-pool-adapt"))
+    (tmp_path / "ok" / "unpinned.json").write_text(json.dumps(unpinned))
+    with pytest.raises(ValueError, match="owner/slug/version"):
+        build("f", tmp_path / "ok" / "unpinned.json", start_recipe=start)
+    assert not any((tmp_path / name).exists() for name in "abcdef")

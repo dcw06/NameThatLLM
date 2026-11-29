@@ -20,12 +20,10 @@ from sklearn.metrics import balanced_accuracy_score
 
 from . import ensemble, pool_adapt
 from .constants import LABELS
-from .data import fingerprint_frame, read_probabilities, read_train
+from .data import fingerprint_frame, read_probabilities, read_train, write_probabilities
 from .pool_compare import MIX_WEIGHTS, cross_fitted_mix, system_report
 from .pool_pretrain import _json, ids_sha256, sha256_file, targets_of
 
-# What every fit of one comparison must share.
-SHARED = ("config", "changes_from_stage_1", "start", "model_revision", "train_fingerprint", "folds_sha256", "epochs")
 COMPARISONS = (("pool_only", "adapted"), ("submitted", "adapted"), ("submitted", "adapted_mix"),
                ("adapted", "adapted_mix"))
 
@@ -49,7 +47,7 @@ def collect(runs: list[Path], official: pd.DataFrame, folds: pd.DataFrame, folds
                 or record["heldout_ids_sha256"] != ids_sha256(ids[held])
                 or record["train_fingerprint"] != fingerprint_frame(official)):
             raise ValueError(f"The fit of {name} was made for other folds or passages")
-        common = {key: record[key] for key in SHARED}
+        common = {key: record[key] for key in pool_adapt.SHARED}
         if shared is not None and common != shared:
             raise ValueError(f"The fit of {name} used another recipe or starting checkpoint")
         shared = common
@@ -145,9 +143,12 @@ def main(argv: list[str] | None = None) -> int:
                   reference_sha256=sha256_file(args.reference), pool_scores_sha256=sha256_file(args.pool_scores),
                   mix_recipe_sha256=sha256_file(args.mix_recipe))
     args.output_dir.mkdir(parents=True, exist_ok=True)
+    report["adapted_scores_sha256"] = {}
+    for epoch, scores in sorted(adapted_by_epoch.items()):
+        table = args.output_dir / f"adapted-{args.split}-epoch{epoch}.parquet"
+        write_probabilities(ids, scores, table)
+        report["adapted_scores_sha256"][str(epoch)] = sha256_file(table)
     _json(args.output_dir / f"comparison-{args.split}.json", report)
-    np.savez(args.output_dir / f"adapted-{args.split}.npz", ids=ids,
-             **{f"epoch{epoch}": scores for epoch, scores in adapted_by_epoch.items()})
     print(json.dumps({key: report[key] for key in ("adapted_mix_weight_by_fold", "adapted_mix_by_weight_all_rows",
                                                    "comparisons")}, indent=2))
     print(json.dumps({name: system["balanced_accuracy"] for name, system in report["systems"].items()}))

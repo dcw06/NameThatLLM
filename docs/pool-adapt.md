@@ -98,3 +98,37 @@ kaggle kernels push -p artifacts/pool_adapt_run        # private; version 1
 The private notebook `daichongwei06/name-that-llm-pool-adapt`, version 1, runs all 11 fits.
 Before the push, the notebook's own worker cell was run locally on a small synthetic model:
 two concurrent processes shared one list of fits, and an injected crash was retried.
+
+## Submission notebook
+
+This section was written while the run was in progress, before any of its results existed.
+
+`scripts/prepare_pool_submission.py` builds the same offline notebook as for the first
+submission (see [pool-pretrain.md](pool-pretrain.md)), now for a stage-2 fit:
+1. the incumbent is refit on every official row;
+2. the test is scored with the `all` fit's weights, pinned by SHA-256;
+3. the two are mixed at the frozen weight.
+
+**The weight** is chosen as before: the best of {0, ¼, ½, ¾, 1} on all official passages of
+the prompt folds, with the stage-2 out-of-fold scores and the incumbent's. `ntl.pool_submit
+freeze` refuses those scores unless their fold fits share the `all` fit's recipe and
+starting checkpoint.
+
+**The `all` fit recorded no scores.** It trained on every official passage, and this run did
+not score them afterwards, so the first submission's check (fresh scores must equal the
+recorded ones) cannot be repeated on these weights. Two checks replace it. Both run on 4,000
+official passages in the visible run, and either stops the notebook:
+
+| Check | What it establishes |
+| --- | --- |
+| `fitted`: the pinned weights classify the official passages at least 10 points above the stage-2 held-out balanced accuracy | These weights were fitted on these passages. The stage-1 weights, or a head that did not load, would score at the held-out level or below |
+| `reproduce`: the same scoring path gives the stage-1 checkpoint the scores its own run recorded (at least 97% agreement) | The scoring code and environment of this notebook are the validated ones |
+
+The weights file itself is tied to the training run by its hash, which that run recorded
+right after saving.
+
+**Local dry run.** With stand-in files (the stage-1 weights as the `all` fit and the
+pool-only scores as its held-out scores), `freeze` and the notebook's own cells ran against
+a fake `/kaggle` tree. The model-scoring commands were replaced by stand-ins, because NF4
+needs CUDA. The hash checks of both checkpoints, `mix`, `fitted`, `reproduce` and the
+submission check ran for real from the embedded source.

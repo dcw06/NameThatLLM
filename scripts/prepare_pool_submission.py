@@ -45,6 +45,39 @@ print("Pinned checkpoint:", CHECKPOINT_DIR, "| step", PINNED["step"], "of", PINN
 '''
 
 
+ADAPTED_DISCOVERY = '''\
+# Attach the stage-2 notebook's output and the pretraining notebook's. Only the fit the mix
+# recipe pins is scored. The stage-1 checkpoint it started from checks the scoring path.
+MIX_RECIPE = json.loads(MIX_RECIPE_JSON)
+START_RECIPE = json.loads(START_RECIPE_JSON)
+PINNED, START = MIX_RECIPE["checkpoint"], START_RECIPE["checkpoint"]
+
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+def attached(pinned):
+    """The one attached directory with this checkpoint's name, holding exactly its weights."""
+    candidates = sorted(path.parent for path in Path("/kaggle/input").rglob(pinned["name"] + "/model.pt"))
+    if len(candidates) != 1:
+        raise RuntimeError("Attach the output of " + pinned["kernel"] + " exactly once; found " + str(candidates))
+    if file_sha256(candidates[0] / "model.pt") != pinned["model_sha256"]:
+        raise RuntimeError("The attached checkpoint of " + pinned["kernel"] + " is not the pinned one")
+    return candidates[0]
+
+CHECKPOINT_DIR = str(attached(PINNED))
+START_DIR = str(attached(START))
+# The scores the stage-1 run recorded for every official passage.
+RECORDED_SCORES = str(Path(START_DIR).parent / f"official-step{START['step']:06d}.parquet")
+if file_sha256(RECORDED_SCORES) != START_RECIPE["official_scores_sha256"]:
+    raise RuntimeError("The recorded official scores are not the ones the stage-1 recipe pins")
+print("Pinned stage-2 fit:", CHECKPOINT_DIR, "| started from", START_DIR, "at step", START["step"])
+'''
+
+
 FIT_AND_PREDICT = '''\
 import time
 FIT_DIR = "/kaggle/working/blend-model"
@@ -91,7 +124,7 @@ REHEARSAL = f'''\
 # The visible test has a few example rows; the hidden rerun has about 4,000.
 # Only for the small visible file, run the identical scoring path on a {REHEARSAL_ROWS:,}-row
 # workload of official training passages. It times the path, and it checks that the pinned
-# checkpoint gives these passages the scores its own run recorded. The scored rerun skips this.
+# adapters are the validated ones. The scored rerun skips this.
 import random
 import shutil
 REHEARSAL = {{"ran": False, "current_test_rows": len(test_rows)}}
@@ -120,11 +153,38 @@ if len(test_rows) < {REHEARSAL_BELOW_ROWS}:
     for name in ("incumbent_profile.json", "pool_probabilities_profile.json", "submission_profile.json"):
         shutil.copy(rehearsal_dir / name, kept / name)
     Path("/kaggle/working/rehearsal.json").write_text(json.dumps(REHEARSAL, indent=2) + chr(10))
+'''
+
+# Stage 1: the pinned checkpoint must give official passages the scores its own run recorded.
+REPRODUCTION = '''\
     # Stops the notebook, so nothing can be submitted, if the scoring path is not the validated one.
     run_runtime("ntl.pool_submit", ["reproduce", "--scores", str(rehearsal_dir / "pool_probabilities.parquet"),
                                     "--sources", str(rehearsal_dir / "sources.csv"),
                                     "--recorded", RECORDED_SCORES, "--recipe", MIX_RECIPE_PATH,
                                     "--output", "/kaggle/working/reproduction.json"])
+'''
+
+# Stage 2: the fit on every official passage recorded no scores. It must know the passages it
+# was fitted on, and the same scoring path must reproduce the stage-1 checkpoint's recorded scores.
+ADAPTED_CHECKS = '''\
+    # Either check stops the notebook, so nothing can be submitted.
+    # 1. The pinned fit knows the official passages far better than held-out ones.
+    run_runtime("ntl.pool_submit", ["fitted", "--scores", str(rehearsal_dir / "pool_probabilities.parquet"),
+                                    "--sources", str(rehearsal_dir / "sources.csv"), "--train", TRAIN,
+                                    "--recipe", MIX_RECIPE_PATH, "--output", "/kaggle/working/fitted.json"])
+    # 2. This scoring path gives the stage-1 checkpoint the scores its own run recorded.
+    run_runtime("ntl.pool_submit", ["score", "--test", str(rehearsal_path), "--model-path", MODEL_DIR,
+                                    "--checkpoint", START_DIR, "--recipe", START_RECIPE_PATH,
+                                    "--output", str(rehearsal_dir / "start_probabilities.parquet"),
+                                    "--device", "cuda:0"])
+    shutil.copy(rehearsal_dir / "start_probabilities_profile.json", kept / "start_probabilities_profile.json")
+    run_runtime("ntl.pool_submit", ["reproduce", "--scores", str(rehearsal_dir / "start_probabilities.parquet"),
+                                    "--sources", str(rehearsal_dir / "sources.csv"),
+                                    "--recorded", RECORDED_SCORES, "--recipe", START_RECIPE_PATH,
+                                    "--output", "/kaggle/working/reproduction.json"])
+'''
+
+REHEARSAL_END = '''\
 Path("/kaggle/working/rehearsal.json").write_text(json.dumps(REHEARSAL, indent=2) + chr(10))
 print(json.dumps(REHEARSAL, indent=2))
 '''
@@ -142,8 +202,13 @@ def _embedded(name: str, text: str) -> str:
 
 def build(username: str, output_dir: str | Path, current_recipe: str | Path, specialist_recipe: str | Path,
           mix_recipe: str | Path, *, styledistance_kernel: str = STYLEDISTANCE_KERNEL,
-          slug: str = SUBMISSION_SLUG, title: str = "Name That LLM pool mix submission") -> dict:
-    """GPU notebook with Internet off: refit the incumbent, score with the pinned adapters, mix."""
+          slug: str = SUBMISSION_SLUG, title: str = "Name That LLM pool mix submission",
+          start_recipe: str | Path | None = None) -> dict:
+    """GPU notebook with Internet off: refit the incumbent, score with the pinned adapters, mix.
+
+    A mix recipe for a stage-2 fit also needs the frozen stage-1 recipe of the checkpoint that
+    fit started from: its recorded scores check the scoring path.
+    """
     exporter = runpy.run_path(str(ROOT / "scripts" / "build_kaggle_notebooks.py"))
     helper = runpy.run_path(str(ROOT / "scripts" / "prepare_blend_submission.py"))
     specialist_helper = runpy.run_path(str(ROOT / "scripts" / "prepare_specialist_submission.py"))
@@ -168,7 +233,21 @@ def build(username: str, output_dir: str | Path, current_recipe: str | Path, spe
             or mix["incumbent"]["specialist_recipe_sha256"] != identity(specialist)):
         raise ValueError("The mix recipe was frozen for a different incumbent")
     checkpoint = mix["checkpoint"]
-    pool_kernel = helper["_pinned"](checkpoint["kernel"], "Pretraining kernel")
+    adapted = checkpoint.get("stage") == 2
+    pool_kernels = [helper["_pinned"](checkpoint["kernel"], "Adapter kernel")]
+    if adapted:
+        if start_recipe is None:
+            raise ValueError("A stage-2 mix recipe needs the stage-1 recipe it started from")
+        texts["start"] = Path(start_recipe).read_text(encoding="utf-8")
+        start = json.loads(texts["start"])
+        if (start.get("kind") != "pool-mix-recipe" or mix.get("start_recipe_sha256") != identity(start)
+                or start["checkpoint"]["model_sha256"] != checkpoint["start"]["model_sha256"]):
+            raise ValueError("The stage-1 recipe is not the one the stage-2 recipe was frozen with")
+        if (mix.get("check") or {}).get("kind") != "fitted-passages":
+            raise ValueError("A stage-2 mix recipe must set the fitted-passages check")
+        pool_kernels.append(helper["_pinned"](start["checkpoint"]["kernel"], "Pretraining kernel"))
+    elif start_recipe is not None:
+        raise ValueError("Only a stage-2 mix recipe takes a stage-1 recipe")
     sources = exporter["package_sources"]()
     if "ntl/pool_submit.py" not in sources:
         raise ValueError("The pool submission module must exist before export")
@@ -182,20 +261,37 @@ def build(username: str, output_dir: str | Path, current_recipe: str | Path, spe
         raise ValueError("Shared dependency cell changed; review the runtime location")
     # Keep the multi-GB environment out of the saved notebook output.
     dependencies = dependencies.replace(original, 'RUNTIME_DIR = Path("/tmp/ntl_env")')
+    if adapted:
+        second = f'''\
+        is fixed: rank-16 adapters and a head on the same NF4 backbone, pretrained on the
+        public Open Pool (CC BY-SA 4.0) and then adapted for {checkpoint["epochs"]} epochs to the
+        {checkpoint["training_rows"]:,} official passages; it is the `{checkpoint["name"]}` fit of
+        `{pool_kernels[0]}`, pinned by hash. The'''
+        closing = '''\
+        `fitted.json` records that the pinned fit knows the official passages, and
+        `reproduction.json` that this scoring path reproduces the stage-1 checkpoint's
+        recorded official scores.'''
+    else:
+        second = f'''\
+        is fixed: rank-16 adapters and a head on the same NF4 backbone, pretrained on the
+        public Open Pool (CC BY-SA 4.0) for {checkpoint["rows_seen"]:,} passages and never on
+        an official one; it is `{checkpoint["name"]}` of that run, pinned by hash. The'''
+        closing = '''\
+        `rehearsal.json` records the 4,000-row
+        scoring time, and `reproduction.json` the check against the recorded official scores.'''
     cell = exporter["cell"]
     cells = [
         cell("markdown", f'''\
         # Name That LLM: incumbent mixed with pool-pretrained adapters
 
-        Offline submission notebook. Attach the official competition data and the four pinned
-        input notebooks (Qwen snapshot, StyleDistance snapshot, neural wheels, and the pool
-        pretraining run `{pool_kernel}`). Select **GPU T4 x2** and **Internet off**.
+        Offline submission notebook. Attach the official competition data and the pinned
+        input notebooks (Qwen snapshot, StyleDistance snapshot, neural wheels, and
+        {" and ".join(f"`{kernel}`" for kernel in pool_kernels)}). Select **GPU T4 x2** and
+        **Internet off**.
 
         Two systems score the current `test.csv`. The incumbent (CPU + frozen Qwen3-8B-Base
         blend with the Claude-GLM specialist) is refit here on every official row. The second
-        is fixed: rank-16 adapters and a head on the same NF4 backbone, pretrained on the
-        public Open Pool (CC BY-SA 4.0) for {checkpoint["rows_seen"]:,} passages and never on
-        an official one; it is `{checkpoint["name"]}` of that run, pinned by hash. The
+''' + second + f'''
         submission is `(1 - v) * incumbent + v * adapters` on class probabilities, with
         `v = {mix["weight"]}` frozen beforehand on every official passage.
         '''),
@@ -206,32 +302,35 @@ def build(username: str, output_dir: str | Path, current_recipe: str | Path, spe
         cell("code", specialist_helper["STYLEDISTANCE_DISCOVERY"]),
         cell("code", _embedded("RECIPE", texts["current"]) + _embedded("SPECIALIST_RECIPE", texts["specialist"])
              + _embedded("MIX_RECIPE", texts["mix"])
+             + (_embedded("START_RECIPE", texts["start"]) if adapted else "")
              + "print('Blend weight:', json.loads(RECIPE_JSON)['weight'],\n"
                "      '| specialist weight:', json.loads(SPECIALIST_RECIPE_JSON)['weight'],\n"
                "      '| mix weight:', json.loads(MIX_RECIPE_JSON)['weight'])\n"),
-        cell("code", CHECKPOINT_DISCOVERY),
+        cell("code", ADAPTED_DISCOVERY if adapted else CHECKPOINT_DISCOVERY),
         cell("code", helper["GPU_PROBE"]),
         cell("code", FIT_AND_PREDICT),
         cell("code", exporter["SUBMISSION_CHECK"]),
-        cell("code", REHEARSAL),
+        cell("code", REHEARSAL + (ADAPTED_CHECKS if adapted else REPRODUCTION) + REHEARSAL_END),
         cell("markdown", '''\
         Submit this saved version's `submission.parquet`. `submission_profile.json` records how
         many rows the mix changed from either system; `scores/` holds both systems' profiles,
-        including what the hidden-state guards bounded. `rehearsal.json` records the 4,000-row
-        scoring time, and `reproduction.json` the check against the recorded official scores.
-        '''),
+        including what the hidden-state guards bounded.
+''' + closing + "\n"),
     ]
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", slug):
         raise ValueError("Notebook slug must use lowercase letters, digits, and hyphens")
     kernel_sources = [specialist_helper["MODEL_KERNEL"], specialist_helper["DEPENDENCY_KERNEL"],
-                      styledistance_kernel, pool_kernel]
+                      styledistance_kernel, *pool_kernels]
     metadata = helper["_metadata"](username, slug, title, gpu=True, internet=False, kernel_sources=kernel_sources)
+    pinned = ("kernel", "name", "stage", "model_sha256") if adapted else (
+        "kernel", "name", "step", "total_steps", "model_sha256")
+    extra = {"start_recipe_sha256": hashlib.sha256(texts["start"].encode()).hexdigest(),
+             "check": mix["check"]} if adapted else {}
     return helper["_write"](Path(output_dir).expanduser().absolute(), cells, metadata, exporter, {
         "current_recipe_sha256": hashlib.sha256(texts["current"].encode()).hexdigest(),
         "specialist_recipe_sha256": hashlib.sha256(texts["specialist"].encode()).hexdigest(),
         "mix_recipe_sha256": hashlib.sha256(texts["mix"].encode()).hexdigest(),
-        "mix_weight": mix["weight"], "checkpoint": {key: checkpoint[key] for key in (
-            "kernel", "name", "step", "total_steps", "model_sha256")},
+        "mix_weight": mix["weight"], "checkpoint": {key: checkpoint[key] for key in pinned}, **extra,
         "kernel_sources": kernel_sources, "embedded_modules": sorted(needed),
         "rehearsal_rows": REHEARSAL_ROWS, "rehearsal_below_rows": REHEARSAL_BELOW_ROWS})
 
@@ -244,13 +343,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--specialist-recipe", type=Path, default=ROOT / "artifacts" / "claude-glm" / "recipe.json")
     parser.add_argument("--mix-recipe", type=Path, default=ROOT / "artifacts" / "pool-pretrain" / "mix-recipe.json")
     parser.add_argument("--styledistance-kernel", default=STYLEDISTANCE_KERNEL, help="owner/slug/version")
+    parser.add_argument("--start-recipe", type=Path, help="stage 2: the frozen stage-1 mix recipe")
     parser.add_argument("--slug", default=SUBMISSION_SLUG)
     parser.add_argument("--title", default="Name That LLM pool mix submission")
     args = parser.parse_args(argv)
     try:
         result = build(args.username, args.output_dir, args.current_recipe, args.specialist_recipe,
                        args.mix_recipe, styledistance_kernel=args.styledistance_kernel, slug=args.slug,
-                       title=args.title)
+                       title=args.title, start_recipe=args.start_recipe)
     except (ValueError, OSError, KeyError) as exc:
         parser.error(str(exc))
     print(json.dumps(result, indent=2))

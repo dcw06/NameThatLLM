@@ -9,7 +9,7 @@ import pandas as pd
 import pytest
 from test_pool_pretrain import run, tiny  # noqa: F401  (shared tiny-Qwen fixture)
 
-from ntl import neural, pool_compare, pool_pretrain, pool_submit
+from ntl import neural, pool_adapt, pool_adapt_compare, pool_compare, pool_pretrain, pool_submit
 from ntl.constants import LABELS
 from ntl.data import read_probabilities, write_probabilities
 from ntl.smoke import synthetic_frames
@@ -167,4 +167,117 @@ def test_command_line_mixes_saved_scores_and_stops_on_a_failed_reproduction(tmp_
     with pytest.raises(ValueError, match="not the ones the recipe was frozen on"):
         pool_submit.main([*arguments[:-1], str(tmp_path / "stale.json"), "--scores", str(tmp_path / "fresh.parquet"),
                           "--output", str(tmp_path / "stale-report.json")])
+    capsys.readouterr()
+
+
+def test_a_stage_two_fit_is_pinned_by_its_record_and_tied_to_its_comparison(tiny, tmp_path, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(neural, "MODEL_REVISION", "synthetic")
+    official = tiny["official"]
+    ids = official["id"].tolist()
+    status = run(tiny, tmp_path / "stage1", max_steps=6)
+    start = tmp_path / "stage1" / status["checkpoint"]
+    recorded_path = tmp_path / "stage1" / "official-step000006.parquet"
+    start_record = pool_submit.checkpoint_record(start, KERNEL)
+    start_recipe = json.loads(json.dumps(pool_submit.freeze_recipe(
+        official, read_probabilities(recorded_path, ids), np.tile(UNIFORM, (len(official), 1)), start_record, {},
+        official_scores_sha256=pool_pretrain.sha256_file(recorded_path))))
+
+    number = official["prompt_id"].map({prompt: index for index, prompt in enumerate(sorted(set(official["prompt_id"])))})
+    pd.DataFrame({"id": official["id"], "prompts": number % 2}).to_csv(tmp_path / "folds.csv", index=False)
+    folds = pool_adapt.read_folds(tmp_path / "folds.csv", official)
+    folds_sha256 = pool_pretrain.sha256_file(tmp_path / "folds.csv")
+    output = tmp_path / "stage2"
+    pool_adapt.work(official, folds, folds_sha256, pool_adapt.partition_names(folds), tiny["model"], start,
+                    start_record["model_sha256"], output, device="cpu")
+
+    record = pool_submit.checkpoint_record(output / "all", "example_user/pool-adapt/1")
+    assert record["stage"] == 2 and record["name"] == "all" and record["kernel"] == "example_user/pool-adapt/1"
+    assert record["model_sha256"] == pool_pretrain.sha256_file(output / "all" / "model.pt")
+    assert record["start"]["model_sha256"] == start_record["model_sha256"] != record["model_sha256"]
+    assert record["training_rows"] == len(official) and record["epochs"] == 2 and record["config"]["step_batches"] == 1
+    assert "stage" not in start_record
+
+    # The comparison behind the held-out scores: its fold fits share the submitted fit's recipe.
+    by_epoch, fits = pool_adapt_compare.collect([output], official, folds, folds_sha256, "prompts")
+    write_probabilities(ids, by_epoch[2], tmp_path / "adapted-prompts-epoch2.parquet")
+    scores_sha256 = pool_pretrain.sha256_file(tmp_path / "adapted-prompts-epoch2.parquet")
+    comparison = {"fits": fits, "adapted_scores_sha256": {"1": "0" * 64, "2": scores_sha256},
+                  "reference_sha256": "r" * 64, "systems": {"adapted": {"balanced_accuracy": 0.25}}}
+    provenance = pool_submit.stage_two_provenance(record, comparison, scores_sha256, "r" * 64, start_recipe)
+    assert provenance["start_recipe_sha256"] == pool_submit.recipe_sha256(start_recipe)
+    assert provenance["check"] == {"kind": pool_submit.FITTED_CHECK, "heldout_balanced_accuracy": 0.25,
+                                   "margin": 0.1, "min_balanced_accuracy": 0.35}
+    other_fits = json.loads(json.dumps(comparison))
+    other_fits["fits"]["shared"]["start"]["model_sha256"] = "1" * 64
+    with pytest.raises(ValueError, match="another recipe or starting checkpoint"):
+        pool_submit.stage_two_provenance(record, other_fits, scores_sha256, "r" * 64, start_recipe)
+    for scores, reference in (("1" * 64, "r" * 64), (comparison["adapted_scores_sha256"]["1"], "r" * 64),
+                              (scores_sha256, "q" * 64)):
+        with pytest.raises(ValueError, match="not the ones of the stage-2 comparison"):
+            pool_submit.stage_two_provenance(record, comparison, scores, reference, start_recipe)
+    for wrong in (dict(start_recipe, kind="other"),
+                  dict(start_recipe, checkpoint=dict(start_record, model_sha256="2" * 64))):
+        with pytest.raises(ValueError, match="does not pin the checkpoint stage 2 started from"):
+            pool_submit.stage_two_provenance(record, comparison, scores_sha256, "r" * 64, wrong)
+
+    recipe = json.loads(json.dumps(pool_submit.freeze_recipe(
+        official, by_epoch[2], np.tile(UNIFORM, (len(official), 1)), record, {},
+        official_scores_sha256=scores_sha256, provenance=provenance)))
+    assert recipe["check"]["min_balanced_accuracy"] == 0.35 and recipe["checkpoint"]["stage"] == 2
+    assert recipe["start_recipe_sha256"] == provenance["start_recipe_sha256"] and "check" not in start_recipe
+    # The pinned fit scores through the same path, with its own weights: not the start's scores.
+    scores, profile = pool_submit.score(official["text"].tolist(), tiny["model"], output / "all", recipe,
+                                        tmp_path / "scratch", device="cpu")
+    assert profile["checkpoint"] == "all" and profile["model_sha256"] == record["model_sha256"]
+    began, _ = pool_submit.score(official["text"].tolist(), tiny["model"], start, start_recipe,
+                                 tmp_path / "scratch", device="cpu")
+    assert not np.allclose(scores, began, atol=1e-6)
+    assert pool_submit.reproduce(began, ids, pd.read_parquet(recorded_path))["reproduced"]
+    with pytest.raises(ValueError, match="not the one the recipe was frozen for"):
+        pool_submit.score(official["text"].tolist(), tiny["model"], start, recipe, tmp_path / "scratch", device="cpu")
+
+    # A record whose weights changed, or of a fit that held passages out, pins nothing.
+    fit_record = json.loads((output / "all" / "fit.json").read_text())
+    (output / "all" / "fit.json").write_text(json.dumps(dict(fit_record, heldout_rows=5)))
+    with pytest.raises(ValueError, match="every official passage"):
+        pool_submit.checkpoint_record(output / "all", KERNEL)
+    (output / "all" / "fit.json").write_text(json.dumps(dict(fit_record, model_sha256="3" * 64)))
+    with pytest.raises(ValueError, match="differ from the ones its record pins"):
+        pool_submit.checkpoint_record(output / "all", KERNEL)
+
+
+def test_fitted_adapters_must_know_their_training_passages(tmp_path, capsys):
+    official, _ = synthetic_frames(n_prompts=4)
+    official.to_csv(tmp_path / "train.csv", index=False)
+    truth = pool_pretrain.targets_of(official)
+    rng = np.random.default_rng(1)
+    sample = rng.integers(0, len(official), size=60)
+    copies = [f"rehearsal-{index:05d}" for index in range(60)]
+    sources = official["id"].to_numpy()[sample].tolist()
+    pd.DataFrame({"id": copies, "source_id": sources}).to_csv(tmp_path / "sources.csv", index=False)
+    # Fitted weights are right on 9 of 10 of their passages; unfitted ones on about half.
+    knows = confident(np.where(rng.random(60) < 0.9, truth[sample], (truth[sample] + 1) % len(LABELS)), 0.8)
+    guesses = confident(np.where(rng.random(60) < 0.5, truth[sample], (truth[sample] + 1) % len(LABELS)), 0.8)
+    report = pool_submit.fitted(knows, sources, official, 0.7)
+    assert report["fitted"] and report["balanced_accuracy"] > 0.8 and report["rows"] == 60
+    assert report["distinct_passages"] == len(set(sources)) < 60
+    assert not pool_submit.fitted(guesses, sources, official, 0.7)["fitted"]
+
+    recipe = dict(recipe_for(0.5), check={"kind": pool_submit.FITTED_CHECK, "min_balanced_accuracy": 0.7})
+    (tmp_path / "recipe.json").write_text(json.dumps(recipe))
+    (tmp_path / "stage1.json").write_text(json.dumps(recipe_for(0.5)))
+    write_probabilities(copies, knows, tmp_path / "knows.parquet")
+    write_probabilities(copies, guesses, tmp_path / "guesses.parquet")
+    arguments = ["fitted", "--sources", str(tmp_path / "sources.csv"), "--train", str(tmp_path / "train.csv")]
+    assert pool_submit.main([*arguments, "--scores", str(tmp_path / "knows.parquet"), "--recipe",
+                             str(tmp_path / "recipe.json"), "--output", str(tmp_path / "fitted.json")]) == 0
+    assert json.loads((tmp_path / "fitted.json").read_text())["fitted"] is True
+    with pytest.raises(ValueError, match="do not know the passages"):
+        pool_submit.main([*arguments, "--scores", str(tmp_path / "guesses.parquet"), "--recipe",
+                          str(tmp_path / "recipe.json"), "--output", str(tmp_path / "failed.json")])
+    assert json.loads((tmp_path / "failed.json").read_text())["fitted"] is False
+    # A stage-1 recipe sets no such check.
+    with pytest.raises(ValueError, match="does not ask for this check"):
+        pool_submit.main([*arguments, "--scores", str(tmp_path / "knows.parquet"), "--recipe",
+                          str(tmp_path / "stage1.json"), "--output", str(tmp_path / "none.json")])
     capsys.readouterr()

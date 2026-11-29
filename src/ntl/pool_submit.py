@@ -1,14 +1,17 @@
-"""Submission path for the pool-pretrained adapters (ntl.pool_pretrain): score the current
-test with one pinned checkpoint and mix the scores with the incumbent's.
+"""Submission path for the pool-pretrained adapters (ntl.pool_pretrain) and their stage-2
+adaptation (ntl.pool_adapt): score the current test with one pinned checkpoint and mix the
+scores with the incumbent's.
 
 The adapters are fixed. A frozen recipe names the checkpoint by the SHA-256 of its weights,
-and no other file is scored. The submission is `(1 - v) * incumbent + v * pool-only` on class
-probabilities. v is chosen once, on every official passage, from the pool-only scores (held
-out by construction) and the incumbent's out-of-fold scores.
+and no other file is scored. The submission is `(1 - v) * incumbent + v * adapters` on class
+probabilities. v is chosen once, on every official passage, from the adapters' held-out scores
+and the incumbent's out-of-fold scores.
 
 Scoring goes through `pool_pretrain.Trainer.predict`, the path that produced the validated
 scores, so the hidden-state guards act here as they did there. `reproduce` checks that on
-official passages against the scores the pretraining run recorded.
+official passages against the scores a pretraining run recorded. A stage-2 fit on every
+official passage recorded no scores: `fitted` checks instead that it knows the passages it was
+fitted on far better than held-out ones.
 """
 
 from __future__ import annotations
@@ -33,11 +36,15 @@ from .data import (
     write_probabilities,
     write_submission,
 )
+from .pool_adapt import SHARED as SHARED_BY_FITS
 from .pool_compare import MIX_WEIGHTS
 from .pool_pretrain import Trainer, _json, config_from, sha256_file, targets_of
 from .selection import first_best
 
 RECIPE_KIND = "pool-mix-recipe"
+FITTED_CHECK = "fitted-passages"
+# A fit on every official passage must beat its recipe's held-out accuracy on them by this much.
+FITTED_MARGIN = 0.10
 # Rescoring an official passage in another batch changes float16 rounding, nothing else.
 MIN_AGREEMENT = 0.97
 MAX_MEAN_DIFFERENCE = 0.02
@@ -49,10 +56,22 @@ def recipe_sha256(recipe: dict) -> str:
 
 
 def checkpoint_record(directory: str | Path, kernel: str) -> dict:
-    """What pins one pretraining checkpoint: its weights, configuration and training inputs."""
+    """What pins one checkpoint: its weights, configuration and training inputs.
+
+    A stage-1 checkpoint is described by its progress record. A stage-2 fit (ntl.pool_adapt)
+    is described by its `fit.json`, and must have held nothing out.
+    """
     directory = Path(directory)
-    progress = json.loads((directory / "progress.json").read_text())
     digest = sha256_file(directory / "model.pt")
+    if (directory / "fit.json").is_file():
+        fit = json.loads((directory / "fit.json").read_text())
+        if fit.get("model_sha256") != digest:
+            raise ValueError("The fit's weights differ from the ones its record pins")
+        if fit["heldout_rows"] != 0:
+            raise ValueError("Only a fit on every official passage is submitted")
+        return {"kernel": kernel, "name": directory.name, "stage": 2, "model_sha256": digest,
+                "training_rows": fit["training_rows"], **{key: fit[key] for key in SHARED_BY_FITS}}
+    progress = json.loads((directory / "progress.json").read_text())
     if progress["files"]["model.pt"] != digest:
         raise ValueError("The checkpoint's weights differ from the ones its progress record pins")
     identity = progress["identity"]
@@ -63,9 +82,36 @@ def checkpoint_record(directory: str | Path, kernel: str) -> dict:
             "pool_sha256": identity["pool_sha256"], "selected_ids_sha256": identity["selected_ids_sha256"]}
 
 
+def stage_two_provenance(checkpoint: dict, comparison: dict, scores_sha256: str, reference_sha256: str,
+                         start_recipe: dict) -> dict:
+    """Tie a stage-2 fit to the comparison its held-out scores come from, and set its check.
+
+    The fold fits behind the scores must share the submitted fit's recipe and starting
+    checkpoint, the scores must be that comparison's last epoch, and the stage-1 recipe must
+    pin the checkpoint every fit started from.
+    """
+    if comparison["fits"]["shared"] != {key: checkpoint[key] for key in SHARED_BY_FITS}:
+        raise ValueError("The held-out scores come from fits of another recipe or starting checkpoint")
+    if (comparison["adapted_scores_sha256"][str(checkpoint["epochs"])] != scores_sha256
+            or comparison["reference_sha256"] != reference_sha256):
+        raise ValueError("The scores or the incumbent are not the ones of the stage-2 comparison")
+    if (start_recipe.get("kind") != RECIPE_KIND
+            or start_recipe["checkpoint"]["model_sha256"] != checkpoint["start"]["model_sha256"]):
+        raise ValueError("The stage-1 recipe does not pin the checkpoint stage 2 started from")
+    heldout = comparison["systems"]["adapted"]["balanced_accuracy"]
+    return {"start_recipe_sha256": recipe_sha256(start_recipe),
+            "check": {"kind": FITTED_CHECK, "heldout_balanced_accuracy": heldout, "margin": FITTED_MARGIN,
+                      "min_balanced_accuracy": heldout + FITTED_MARGIN}}
+
+
 def freeze_recipe(official: pd.DataFrame, pool_only: np.ndarray, incumbent: np.ndarray, checkpoint: dict,
-                  incumbent_recipes: dict, *, official_scores_sha256: str, validation: dict | None = None) -> dict:
-    """Choose the mix weight once, on every official passage; ties keep the smaller weight."""
+                  incumbent_recipes: dict, *, official_scores_sha256: str, validation: dict | None = None,
+                  provenance: dict | None = None) -> dict:
+    """Choose the mix weight once, on every official passage; ties keep the smaller weight.
+
+    `pool_only` holds the adapters' held-out scores. `provenance` adds what a stage-2 recipe
+    also pins (`stage_two_provenance`).
+    """
     truth = targets_of(official)
     if pool_only.shape != incumbent.shape or pool_only.shape != (len(truth), len(LABELS)):
         raise ValueError("Expected one row of class probabilities per official passage from both systems")
@@ -76,7 +122,7 @@ def freeze_recipe(official: pd.DataFrame, pool_only: np.ndarray, incumbent: np.n
             "balanced_accuracy_by_weight": {str(key): value for key, value in scores.items()},
             "checkpoint": checkpoint, "official_scores_sha256": official_scores_sha256,
             "incumbent": incumbent_recipes, "train_fingerprint": fingerprint_frame(official),
-            "validation": validation or {}}
+            "validation": validation or {}, **(provenance or {})}
 
 
 def _checked_recipe(recipe: dict) -> dict:
@@ -151,14 +197,28 @@ def reproduce(scores: np.ndarray, source_ids: list[str], recorded: pd.DataFrame)
     return report
 
 
+def fitted(scores: np.ndarray, source_ids: list[str], official: pd.DataFrame, minimum: float) -> dict:
+    """Balanced accuracy of fresh scores on copies of official passages the adapters were
+    fitted on. Weights that were not fitted on them score at the held-out level or below."""
+    truth = pd.Series(targets_of(official), index=official["id"].astype(str)).loc[source_ids].to_numpy()
+    accuracy = float(balanced_accuracy_score(truth, scores.argmax(axis=1)))
+    return {"rows": len(source_ids), "distinct_passages": len(set(source_ids)), "balanced_accuracy": accuracy,
+            "min_balanced_accuracy": minimum, "fitted": accuracy >= minimum}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     freeze = commands.add_parser("freeze", help="Choose the mix weight on every official passage")
     freeze.add_argument("--train", type=Path, required=True)
-    freeze.add_argument("--checkpoint", type=Path, required=True, help="checkpoint-NNNNNN of the pretraining run")
-    freeze.add_argument("--scores", type=Path, required=True, help="official-stepNNNNNN.parquet of that checkpoint")
-    freeze.add_argument("--kernel", required=True, help="owner/slug/version of the pretraining notebook")
+    freeze.add_argument("--checkpoint", type=Path, required=True,
+                        help="checkpoint-NNNNNN of the pretraining run, or the `all` fit of stage 2")
+    freeze.add_argument("--scores", type=Path, required=True,
+                        help="held-out scores of every official passage: official-stepNNNNNN.parquet of that "
+                             "checkpoint, or the last epoch's table of the stage-2 comparison")
+    freeze.add_argument("--kernel", required=True, help="owner/slug/version of the notebook that saved the checkpoint")
+    freeze.add_argument("--comparison", type=Path, help="stage 2: comparison-<split>.json behind --scores")
+    freeze.add_argument("--start-recipe", type=Path, help="stage 2: the frozen stage-1 mix recipe")
     freeze.add_argument("--reference", type=Path, required=True, help="the locked incumbent (ntl.style_adapt lock)")
     freeze.add_argument("--current-recipe", type=Path, required=True)
     freeze.add_argument("--specialist-recipe", type=Path, required=True)
@@ -183,6 +243,12 @@ def main(argv: list[str] | None = None) -> int:
     check.add_argument("--recorded", type=Path, required=True)
     check.add_argument("--recipe", type=Path, required=True)
     check.add_argument("--output", type=Path, required=True)
+    known = commands.add_parser("fitted", help="Stage 2: fresh scores of the passages the adapters were fitted on")
+    known.add_argument("--scores", type=Path, required=True)
+    known.add_argument("--sources", type=Path, required=True, help="CSV of id, source_id (an official passage)")
+    known.add_argument("--train", type=Path, required=True)
+    known.add_argument("--recipe", type=Path, required=True)
+    known.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
     if args.command == "freeze":
         if args.output.exists():
@@ -193,30 +259,40 @@ def main(argv: list[str] | None = None) -> int:
         locked = np.load(args.reference.with_suffix(".npz"), allow_pickle=False)
         if locked["ids"].tolist() != ids or reference["train_fingerprint"] != fingerprint_frame(official):
             raise ValueError("The locked incumbent is for other rows")
-        progress = json.loads((args.checkpoint / "progress.json").read_text())
-        if progress["identity"]["train_fingerprint"] != fingerprint_frame(official):
-            raise ValueError("The checkpoint's run scored another training file")
-        if args.scores.name != f"official-step{progress['step']:06d}.parquet":
-            raise ValueError("The scores are not the ones recorded at this checkpoint's step")
+        record = checkpoint_record(args.checkpoint, args.kernel)
         specialist = json.loads(args.specialist_recipe.read_text())
         current_sha = recipe_sha256(json.loads(args.current_recipe.read_text()))
         if specialist["current_recipe_sha256"] != current_sha:
             raise ValueError("The specialist recipe was frozen for a different current system")
+        provenance = None
+        if record.get("stage") == 2:
+            if args.comparison is None or args.start_recipe is None:
+                raise ValueError("A stage-2 fit needs --comparison and --start-recipe")
+            if record["train_fingerprint"] != fingerprint_frame(official):
+                raise ValueError("The fit was made on another training file")
+            provenance = stage_two_provenance(
+                record, json.loads(args.comparison.read_text()), sha256_file(args.scores),
+                sha256_file(args.reference), json.loads(args.start_recipe.read_text()))
+        else:
+            progress = json.loads((args.checkpoint / "progress.json").read_text())
+            if progress["identity"]["train_fingerprint"] != fingerprint_frame(official):
+                raise ValueError("The checkpoint's run scored another training file")
+            if args.scores.name != f"official-step{progress['step']:06d}.parquet":
+                raise ValueError("The scores are not the ones recorded at this checkpoint's step")
         validation = {}
         for path in args.validation:
             result = json.loads(path.read_text())
             validation[str(path)] = {
                 "balanced_accuracy": {name: system["balanced_accuracy"] for name, system in result["systems"].items()},
-                "mix_weight_by_fold": result["mix_weight_by_fold"],
+                **{key: value for key, value in result.items() if key.endswith("mix_weight_by_fold")},
                 "comparisons": {name: {"delta": item["balanced_accuracy_delta"],
                                        "delta_95_interval": item["delta_95_interval"]}
                                 for name, item in result["comparisons"].items()}}
         recipe = freeze_recipe(
-            official, read_probabilities(args.scores, ids), locked["probabilities"],
-            checkpoint_record(args.checkpoint, args.kernel),
+            official, read_probabilities(args.scores, ids), locked["probabilities"], record,
             {"reference_sha256": sha256_file(args.reference), "current_recipe_sha256": current_sha,
              "specialist_recipe_sha256": recipe_sha256(specialist)},
-            official_scores_sha256=sha256_file(args.scores), validation=validation)
+            official_scores_sha256=sha256_file(args.scores), validation=validation, provenance=provenance)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         _json(args.output, recipe)
         print(json.dumps({key: recipe[key] for key in ("weight", "balanced_accuracy_by_weight")}, indent=2))
@@ -233,6 +309,19 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report, indent=2))
         if not report["reproduced"]:
             raise ValueError("The checkpoint does not reproduce its recorded scores on official passages")
+        return 0
+    if args.command == "fitted":
+        check = recipe.get("check") or {}
+        if check.get("kind") != FITTED_CHECK:
+            raise ValueError("The recipe does not ask for this check")
+        sources = pd.read_csv(args.sources, dtype=str, keep_default_na=False)
+        report = fitted(read_probabilities(args.scores, sources["id"].tolist()), sources["source_id"].tolist(),
+                        read_train(args.train), check["min_balanced_accuracy"])
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        _json(args.output, report)
+        print(json.dumps(report, indent=2))
+        if not report["fitted"]:
+            raise ValueError("The adapters do not know the passages they were fitted on")
         return 0
     test = read_test(args.test)
     ids = test["id"].tolist()

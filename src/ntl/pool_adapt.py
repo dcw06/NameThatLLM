@@ -46,6 +46,8 @@ EPOCHS = 2
 # Half of stage 1's learning rates; one micro-batch of 16 passages per optimizer step.
 CHANGES = {"adapter_learning_rate": 5e-5, "head_learning_rate": 5e-4, "step_batches": 1}
 ALL = "all"
+# The fields of fit.json that every fit of one recipe and one starting checkpoint shares.
+SHARED = ("config", "changes_from_stage_1", "start", "model_revision", "train_fingerprint", "folds_sha256", "epochs")
 
 
 def adapt_config(saved: dict) -> PretrainConfig:
