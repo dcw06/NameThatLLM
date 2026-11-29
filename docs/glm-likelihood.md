@@ -278,12 +278,53 @@ point better here, as its authors report.
   needs the same features for the test passages, from the same models, binary and prefix.
   Whether this project's notebook reproduces the public tables is the first thing to check.
 
+## Check run (launched November 28, 2026)
+
+This section was written while the run was in progress, before any of its results existed.
+
+**Question.** Does a notebook of this project, with Internet off, compute the same features
+as the public tables, and how long does it take?
+
+The private notebook `daichongwei06/name-that-llm-glm-likelihood-check`, version 1, scores
+300 official passages (a fixed random sample) under both models and keeps the two feature
+tables, the logs and the timings. It trains nothing and writes no submission.
+
+| Part | What runs | Pinned by |
+| --- | --- | --- |
+| Binary | `ntl-segrun` from the output of `estopadilla/ntl-glm-prefix-ab`, version 2, with the CUDA 13 runtime shipped next to it | SHA-256 `a9e071e1…` |
+| Pipeline scripts | `run_pipeline.py`, `segio.py` and `features.py` from the payload of the public 0.716 notebook | SHA-256 of the payload, `8e955eb2…` |
+| Models | The 6 and 19 layer segments of the three public datasets | File names and counts |
+| Settings | The prefix with the request, 160 tokens per passage, batches of 8, no packing | As in the public feature runs |
+
+- **The binary is another participant's build.** It runs inside Kaggle's session with
+  Internet off. Building it from the published patch in a notebook of this project is
+  possible and was not done for this check.
+- **The scripts are run unchanged.** They read the passage ids without a declared type, which
+  is safe for the official ids and would not be for arbitrary test ids. A submission
+  notebook must pass its own row numbers.
+
+**The check** (`ntl.glm_likelihood_check`) fits the member on the public tables of all 2,699
+official passages. It then asks what the member says about the 300 sampled passages from
+the computed features and from the public ones. The limits were set before the run:
+
+| Measure | Limit |
+| --- | --- |
+| The member's predicted class agrees | at least 95% of the passages |
+| Mean absolute difference in the member's probabilities | at most 0.02 |
+
+Exact equality is not expected. The public authors report that the same passage scored in
+another batch differs by about 0.009 in mean log-probability.
+
+```sh
+PYTHONPATH=src .venv/bin/python scripts/prepare_glm_likelihood_check.py --username daichongwei06
+kaggle kernels push -p artifacts/glm_likelihood_check        # private; version 1
+```
+
+Before the push, the notebook's own cells ran locally against a stand-in Kaggle tree, with
+stand-ins for the binary and the pipeline script.
+
 ## Next step
 
-Run the two models inside a private offline notebook on a sample of official passages:
-1. check that the computed features equal the public tables;
-2. measure the time per passage on Kaggle's two T4s with Internet off.
-
-Only then build the submission notebook: the current system, then the likelihood stage on
-the half of the test with the most GLM probability, with the member and `W` frozen on all
-official passages.
+If the check passes, build the submission notebook: the current system, then the likelihood
+stage on the half of the test with the most GLM probability, with the member and `W` frozen
+on all official passages.
