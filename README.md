@@ -43,7 +43,8 @@ anyway on the owner's decision, the stage-2 mix is the current best system: **0.
 public leaderboard.
 The [GLM likelihood probe](docs/glm-likelihood.md) adds public likelihood features under the
 open-weight GLM 5.3 models. Offline it lifts that system to 0.6635 (+3.7 points), mostly by
-telling GLM 5.3 from GLM 5.3 Flash. No notebook of this project has run the two models yet.
+telling GLM 5.3 from GLM 5.3 Flash. A private check run computed the features in a notebook
+of this project: the blend's labels from them are as accurate as from the public features.
 
 ## Local setup
 
@@ -211,8 +212,15 @@ passages with the most GLM probability. Out of fold the system rises from 0.6264
 **0.6635** with prompts held out (+3.71 points, 95% interval [+2.70, +4.70]) and from 0.6290
 to 0.6653 with subject areas held out (+3.63, [+2.52, +4.71]). Recall of GLM 5.3 goes from
 33% to 74% and of GLM 5.3 Flash from 41% to 77%; Claude Fable 5 stays the weakest class at
-about 38%. The features were computed by other participants. The next step is to run the two
-models in a notebook of this project, check that it reproduces those features, and measure
-the time.
+about 38%. The features were computed by other participants.
+
+A private check run (November 29, 2026) scored 300 official passages under both models in a
+notebook of this project, with Internet off. The features are not equal to the public ones:
+the member's top label agreed on 85% of the passages, below the 95% limit set for the check.
+The blend's labels were as accurate from the computed features as from the public ones (209
+and 209 correct of 300 with prompts held out, 212 and 210 with subject areas held out;
+system 190 and 200). Scoring takes 1.8 and 3.3 seconds per passage, so half of a
+4,000-passage test takes about 3.2 hours. The next step is a private run of the submission
+notebook.
 The written final deadline is January 13, 2027, while live metadata previously showed
 January 14; plan for the earlier date until the host resolves the discrepancy.

@@ -222,3 +222,62 @@ def test_computed_features_are_compared_through_the_member(tmp_path):
     made["flash"].iloc[rows[:-1]].to_csv(tmp_path / "flash-computed.csv", index=False)
     with pytest.raises(ValueError, match="same official passages"):
         check.main(arguments)
+
+
+def test_the_blend_is_compared_on_the_sampled_passages_from_both_sets_of_features():
+    from ntl import glm_likelihood_check as check
+
+    official, rng = official_frame(), np.random.default_rng(13)
+    truth, made = targets_of(official), tables(official, rng)
+    folds = official["prompt_id"].str[1:].astype(int).to_numpy() % 5
+    public = {model: made[model][list(gl.FEATURES)].to_numpy() for model in gl.MODELS}
+    system, rows = system_scores(official, rng), rng.permutation(len(official))[:60]
+    near = {model: public[model][rows] + 1e-4 * rng.normal(size=(60, len(gl.FEATURES))) for model in gl.MODELS}
+    report = check.blend(truth, folds, system, public, near, rows, weight=1.0, cover=0.5)
+    pair = int(np.isin(truth[rows], [GLM, FLASH]).sum())
+    assert report["passages"] == 60 and report["pair_passages"] == pair and report["labels_that_differ"] == 0
+    assert report["label_agreement_on_selected"] == 1.0
+    assert report["systems"]["from_computed"] == report["systems"]["from_public"]
+    # The member settles the pair the system cannot tell apart.
+    assert report["systems"]["from_public"]["pair_recall"] == pair > report["systems"]["system"]["pair_recall"]
+    assert report["systems"]["from_public"]["lost"] == 0 and report["systems"]["system"]["gained"] == 0
+    # Features that name the other GLM flip the labels of the sampled GLM passages, and only there.
+    swapped = {"flash": public["glm53"][rows], "glm53": public["flash"][rows]}
+    report = check.blend(truth, folds, system, public, swapped, rows, weight=1.0, cover=0.5)
+    assert report["labels_that_differ"] == report["differing_right_from_public"] == pair
+    assert report["differing_right_from_computed"] == 0 and report["systems"]["from_computed"]["pair_recall"] == 0
+    assert report["label_agreement_on_selected"] < 1.0
+
+
+def test_tables_made_under_other_settings_are_reported_next_to_the_computed_ones():
+    from ntl import glm_likelihood_check as check
+
+    official, rng = official_frame(), np.random.default_rng(17)
+    truth, made = targets_of(official), tables(official, rng)
+    public = {model: made[model][list(gl.FEATURES)].to_numpy() for model in gl.MODELS}
+    rows = rng.permutation(len(official))[:40]
+    near = {model: public[model][rows] + 1e-4 * rng.normal(size=(40, len(gl.FEATURES))) for model in gl.MODELS}
+    other = {model: public[model][rng.permutation(len(official))] for model in gl.MODELS}
+    report = check.agreement(public, near, rows, truth, contrast=other)
+    assert report["member"]["argmax_agreement"] > report["contrast"]["argmax_agreement"]
+    assert report["member"]["mean_abs_difference"] < report["contrast"]["mean_abs_difference"]
+    assert "contrast" not in check.agreement(public, near, rows, truth)
+
+
+def test_costs_come_from_the_timing_file_and_the_binary_log(tmp_path):
+    from ntl import glm_likelihood_check as check
+
+    for model, segments in (("flash", 2), ("glm53", 3)):
+        (tmp_path / f"{model}_timing.json").write_text(json.dumps(
+            {"n_texts": 50, "n_done": 50, "n_rows": 7000, "total_s": 400.0, "segments": [f"s{k}" for k in range(segments)]}))
+        (tmp_path / f"{model}_run.log").write_text("".join(
+            f"loading\nntl-segrun: done. load 20.0 s, compute {100 / segments:.4f} s\n" for _ in range(segments)))
+    report = check.costs(tmp_path)
+    for model in gl.MODELS:
+        assert report[model]["per_passage"] == pytest.approx(2.0, abs=1e-3)
+        assert report[model]["fixed"] == pytest.approx(300.0, abs=1e-2) and report[model]["passages"] == 50
+    assert report["glm53"]["load_seconds"] == 60.0
+    # A log with a segment missing is not a finished run.
+    (tmp_path / "glm53_run.log").write_text("ntl-segrun: done. load 20.0 s, compute 50.0 s\n")
+    with pytest.raises(ValueError, match="one finished run per layer segment"):
+        check.costs(tmp_path)

@@ -36,8 +36,13 @@ PREFIX = "[gMASK]<sop><|system|>Reasoning Effort: Low<|user|>{user}<|assistant|>
 USER_TEMPLATE = "Write a single paragraph of about {n_words} words, with no title or headings."
 MAX_TEXT_TOKENS = 160
 SEQ_BATCH = 8
-MIN_AGREEMENT = glm_likelihood_check.MIN_AGREEMENT
-MAX_MEAN_DIFFERENCE = glm_likelihood_check.MAX_MEAN_DIFFERENCE
+# A guard against a pipeline that is set up wrongly, not a test of equality: the same passage
+# scored in another run does not get the same features. In the check run the member's top
+# label agreed on 85% of the passages (mean probability difference 0.007) for features
+# computed with these settings, and on 22% (0.043) for features made with another prefix
+# (docs/glm-likelihood.md). The limits sit between the two.
+MIN_AGREEMENT = 0.70
+MAX_MEAN_DIFFERENCE = 0.02
 # The blend changed about one label in eight out of fold. Far more means the features are not
 # the ones the member was fit on, and nothing is written. A test of a few passages can change
 # that share by chance, so the guard needs this many.

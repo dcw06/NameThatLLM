@@ -323,8 +323,114 @@ kaggle kernels push -p artifacts/glm_likelihood_check        # private; version 
 Before the push, the notebook's own cells ran locally against a stand-in Kaggle tree, with
 stand-ins for the binary and the pipeline script.
 
+### Result (November 29, 2026)
+
+**Answer.** The public binary runs in a notebook of this project with Internet off, and at
+the public speed. The check failed one of its two limits: the member's top label agreed on
+85% of the passages, not 95%. The labels of the blend, which are what a submission holds,
+were as accurate from the computed features as from the public ones.
+
+| Measure | Limit set before the run | Result |
+| --- | --- | --- |
+| The member's predicted class agrees | at least 95% of the passages | **85.3%** (256 of 300): failed |
+| Mean absolute difference in the member's probabilities | at most 0.02 | 0.0068: passed |
+
+Both models scored all 300 passages (exit code 0), and every passage has the same token
+count as in the public tables. The notebook ran for 46 minutes.
+
+**How the features differ.** The absolute difference in a passage's mean log-probability:
+
+| | GLM 5.3 Flash | GLM 5.3 |
+| --- | ---: | ---: |
+| Median | 0.0012 | 0.019 |
+| Mean | 0.0084 | 0.081 |
+| Passages that differ by more than 0.05 | 6 | 48 |
+| Passages that differ by more than 1.0 | 1 | 8 |
+
+- **Flash matches the public authors' figure** of about 0.009 between batches. GLM 5.3 is
+  about ten times less stable, and a few passages get a quite different score.
+- **The public tables hold the same kind of outlier.** Of the 8 large GLM 5.3 differences,
+  the lower value is the public one for 6 and this run's for 2.
+- **The cause was not established.** The recorded settings are the same as the public runs'
+  and the GPUs are the same model. What differs is which passages share a batch of 8. The
+  small differences are unrelated between the two models (correlation 0.01), as numerical
+  noise would be; both models route every token to 8 of several hundred experts, where a
+  small change can pick another expert. A few large differences hit the same passage under
+  both models, which points to the batch. The binary's source was not read.
+- **The member's top label is easy to move.** Out of fold the member alone is right on 22%
+  of the passages, and it often holds several classes at nearly the same probability. Its
+  probabilities moved by 0.0068 on average; its top label moved on 44 passages.
+
+**What the differences do to the labels.** This comparison was added after the result above
+was seen. As in the probe, each fold's member is fit on the public features of the other
+folds, and the blend has the frozen weight and selection. The member then scores the 300
+sampled passages twice: from the public features and from the computed ones.
+
+| On the 300 sampled passages | Prompts held out | Subject areas held out |
+| --- | ---: | ---: |
+| System, correct | 190 | 200 |
+| Blend from the public features, correct | 209 | 210 |
+| Blend from the computed features, correct | 209 | 212 |
+| Labels that differ between the two blends | 7 | 2 |
+| GLM passages labelled correctly, of 39: system / public / computed | 13 / 30 / 30 | 14 / 27 / 29 |
+
+- **The gain survives features that this project computed.** It is the same size from
+  either set of features, on a sample scored with other batch-mates than in the public run.
+- **300 passages measure the gain loosely.** The comparison shows that the two sets of
+  features lead to nearly the same labels, not a new estimate of the gain.
+
+**Speed.** Seconds per passage for the scoring itself, and the rest of each model's run:
+
+| | GLM 5.3 Flash | GLM 5.3 |
+| --- | ---: | ---: |
+| Whole run, 300 passages | 1,058 s | 1,718 s |
+| Scoring, per passage | 1.82 s | 3.28 s |
+| Scoring in the two public runs, per passage | 1.76 s, 1.81 s | 3.19 s, 3.17 s |
+| Loading the segments, tokenizing, starting | 511 s | 734 s |
+
+- **Half of a 4,000-passage test takes about 3.2 hours** at these figures
+  (511 + 734 + 2,000 × 5.10 seconds).
+- **The fixed part of Flash was larger than in the public runs** (511 s against 236 s and
+  303 s): the steps before its first segment took about three minutes here. For GLM 5.3 it
+  was close (734 s against 585 s and 700 s).
+
+**Guard for the submission notebook.** The notebook rehearses the stage on official
+passages and stops if the member's answers are far from the recorded ones. The 95% limit
+would stop a correct notebook, so the guard has new limits, chosen after this result and
+placed between two measured cases:
+
+| | Member's top label agrees | Mean probability difference |
+| --- | ---: | ---: |
+| Features computed with the right settings (this run) | 85.3% | 0.0068 |
+| Features made with another prefix (the earlier public tables, same 300 passages) | 22.3% | 0.043 |
+| **Guard** | **at least 70%** | **at most 0.02** |
+
+The rehearsal scores 400 official passages in a new run with other batches, so it tests
+these limits on data they were not chosen on.
+
+```sh
+kaggle kernels output daichongwei06/name-that-llm-glm-likelihood-check -p artifacts/glm_likelihood_check/run
+PUBLIC=artifacts/glm-likelihood/public
+RUN=artifacts/glm_likelihood_check/run/glm_likelihood
+PYTHONPATH=src .venv/bin/python -m ntl.glm_likelihood_check --train data/raw/train.csv \
+  --flash $PUBLIC/ntl-glm-prefix-ab-v1/out/flash_features.csv $PUBLIC/ntl-glm-prefix-ab-v2/out/flash_features.csv \
+  --glm53 $PUBLIC/ntl-glm-prefix-ab-v1/out/glm53_features.csv $PUBLIC/ntl-glm-prefix-ab-v2/out/glm53_features.csv \
+  --computed-flash $RUN/flash_features.csv --computed-glm53 $RUN/glm53_features.csv \
+  --contrast-flash $PUBLIC/ntl-glm-likelihood-train-v3/out/flash_features.csv \
+  --contrast-glm53 $PUBLIC/ntl-glm-likelihood-train-v3/out/glm53_features.csv \
+  --folds artifacts/pool-adapt/folds.csv --split prompts \
+  --reference artifacts/styledistance-adapt/reference-prompts.json \
+  --adapted-scores artifacts/pool-adapt/compare/adapted-prompts-epoch2.parquet \
+  --stage-2-comparison artifacts/pool-adapt/compare/comparison-prompts.json \
+  --mix-recipe artifacts/pool-adapt/mix-recipe.json --recipe artifacts/glm-likelihood/recipe.json \
+  --run-dir $RUN --costs artifacts/glm-likelihood/costs.json \
+  --output artifacts/glm-likelihood/check-prompts.json
+# Likewise for --split topics8. The command exits with an error: the 95% limit is not met.
+```
+
 ## Next step
 
-If the check passes, build the submission notebook: the current system, then the likelihood
-stage on the half of the test with the most GLM probability, with the member and `W` frozen
-on all official passages.
+Build the submission notebook: the current system, then the likelihood stage on the half of
+the test with the most GLM probability, with the member and `W` frozen on all official
+passages. Run it privately first. Whether to submit it is the owner's decision, because the
+check did not meet the limit that was set for it.

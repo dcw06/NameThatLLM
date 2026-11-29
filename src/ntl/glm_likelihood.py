@@ -74,17 +74,21 @@ def feature_matrix(flash: np.ndarray, glm53: np.ndarray) -> np.ndarray:
 
 
 def member_log_probabilities(features: np.ndarray, truth: np.ndarray, folds: np.ndarray, *,
-                             c: float = MEMBER_C) -> np.ndarray:
+                             c: float = MEMBER_C, scored: np.ndarray | None = None) -> np.ndarray:
     """Out-of-fold log-probabilities of the member, in `LABELS` order: each fold is scored by
-    a standardization and logistic regression fit on the other folds."""
-    scores = np.full((len(truth), len(LABELS)), np.nan)
+    a standardization and logistic regression fit on the other folds.
+
+    `scored` holds other features of the same passages: each fold's model, still fit on
+    `features`, then scores the fold's rows of `scored`.
+    """
+    scores, scored = np.full((len(truth), len(LABELS)), np.nan), features if scored is None else scored
     for fold in sorted(set(folds)):
         rest = folds != fold
         if set(truth[rest]) != set(range(len(LABELS))):
             raise ValueError(f"The training passages of fold {fold} do not hold every class")
         model = make_pipeline(StandardScaler(), LogisticRegression(C=c, max_iter=5000))
         model.fit(features[rest], truth[rest])
-        scores[~rest] = model.predict_log_proba(features[~rest])  # classes_ is 0..17 in order
+        scores[~rest] = model.predict_log_proba(scored[~rest])  # classes_ is 0..17 in order
     return scores
 
 
@@ -165,6 +169,29 @@ def compare(official: pd.DataFrame, folds: np.ndarray, system: np.ndarray, membe
     return report
 
 
+def read_system(official: pd.DataFrame, *, folds: Path, split: str, reference: Path, adapted_scores: Path,
+                stage_2_comparison: Path, mix_recipe: Path) -> tuple[np.ndarray, np.ndarray, dict]:
+    """The folds of `split`, the submitted system's out-of-fold probabilities on every official
+    passage, and the stage-2 comparison that pins the files they are read from."""
+    ids = official["id"].to_numpy().astype(str)
+    recorded, recipe = json.loads(stage_2_comparison.read_text()), json.loads(mix_recipe.read_text())
+    epoch = str(recipe["checkpoint"]["epochs"])
+    if (recorded["split"] != split or recorded["folds_sha256"] != sha256_file(folds)
+            or recorded["reference_sha256"] != sha256_file(reference)
+            or recorded["adapted_scores_sha256"][epoch] != sha256_file(adapted_scores)
+            or recipe["checkpoint"]["folds_sha256"] != recorded["folds_sha256"]):
+        raise ValueError("The folds, the incumbent or the adapters' scores are not the ones stage 2 was compared on")
+    locked = np.load(reference.with_suffix(".npz"), allow_pickle=False)
+    if not np.array_equal(locked["ids"], ids):
+        raise ValueError("The locked incumbent is for other rows")
+    weight = recipe["weight"]
+    system = (1 - weight) * locked["probabilities"] + weight * read_probabilities(adapted_scores, ids)
+    accuracy = float(balanced_accuracy_score(targets_of(official), system.argmax(axis=1)))
+    if accuracy != recorded["adapted_mix_by_weight_all_rows"][str(weight)]:
+        raise ValueError("The system's scores do not reproduce the balanced accuracy stage 2 recorded")
+    return pool_adapt.read_folds(folds, official)[split].to_numpy(), system, recorded
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--train", type=Path, required=True)
@@ -184,22 +211,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     official = read_train(args.train)
     ids = official["id"].to_numpy().astype(str)
-    folds = pool_adapt.read_folds(args.folds, official)[args.split].to_numpy()
-    recorded, recipe = json.loads(args.stage_2_comparison.read_text()), json.loads(args.mix_recipe.read_text())
-    epoch = str(recipe["checkpoint"]["epochs"])
-    if (recorded["split"] != args.split or recorded["folds_sha256"] != sha256_file(args.folds)
-            or recorded["reference_sha256"] != sha256_file(args.reference)
-            or recorded["adapted_scores_sha256"][epoch] != sha256_file(args.adapted_scores)
-            or recipe["checkpoint"]["folds_sha256"] != recorded["folds_sha256"]):
-        raise ValueError("The folds, the incumbent or the adapters' scores are not the ones stage 2 was compared on")
-    locked = np.load(args.reference.with_suffix(".npz"), allow_pickle=False)
-    if not np.array_equal(locked["ids"], ids):
-        raise ValueError("The locked incumbent is for other rows")
-    weight = recipe["weight"]
-    system = (1 - weight) * locked["probabilities"] + weight * read_probabilities(args.adapted_scores, ids)
-    truth = targets_of(official)
-    if float(balanced_accuracy_score(truth, system.argmax(axis=1))) != recorded["adapted_mix_by_weight_all_rows"][str(weight)]:
-        raise ValueError("The system's scores do not reproduce the balanced accuracy stage 2 recorded")
+    folds, system, recorded = read_system(official, folds=args.folds, split=args.split, reference=args.reference,
+                                          adapted_scores=args.adapted_scores,
+                                          stage_2_comparison=args.stage_2_comparison, mix_recipe=args.mix_recipe)
+    weight, truth = json.loads(args.mix_recipe.read_text())["weight"], targets_of(official)
     features = feature_matrix(*(read_features(getattr(args, model), ids) for model in MODELS))
     member_log = member_log_probabilities(features, truth, folds)
     report = compare(official, folds, system, member_log)
