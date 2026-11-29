@@ -196,5 +196,7 @@ of ten folds), scores 0.6223 and 0.6290 against the submitted mix's 0.6183 and 0
 points with prompts held out ([−0.78, +1.63]) and +2.81 with subject areas held out
 ([+1.56, +4.11]). The rule fixed before the run asked for a clear gain on both, so the
 candidate does not replace the submitted system under it.
+Its [submission notebook](docs/pool-adapt.md#submission-notebook) was prepared anyway and ran
+on Kaggle in 43 minutes with both of its checks passing; it has not been submitted.
 The written final deadline is January 13, 2027, while live metadata previously showed
 January 14; plan for the earlier date until the host resolves the discrepancy.

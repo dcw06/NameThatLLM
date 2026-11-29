@@ -293,3 +293,89 @@ pool-only scores as its held-out scores), `freeze` and the notebook's own cells 
 a fake `/kaggle` tree. The model-scoring commands were replaced by stand-ins, because NF4
 needs CUDA. The hash checks of both checkpoints, `mix`, `fitted`, `reproduce` and the
 submission check ran for real from the embedded source.
+
+### Built from the run (November 28, 2026)
+
+**Prepared on request, not under the rule.** The [decision rule](#decision) is not met, so
+this notebook is not the replacement the rule would name. It exists so that submitting the
+candidate is one command if the owner decides to. It has not been submitted.
+
+```sh
+PYTHONPATH=src .venv/bin/python -m ntl.pool_submit freeze --train data/raw/train.csv \
+  --checkpoint artifacts/pool-adapt/run/pool_adapt/all \
+  --scores artifacts/pool-adapt/compare/adapted-prompts-epoch2.parquet \
+  --kernel daichongwei06/name-that-llm-pool-adapt/1 \
+  --comparison artifacts/pool-adapt/compare/comparison-prompts.json \
+  --start-recipe artifacts/pool-pretrain/mix-recipe.json \
+  --reference artifacts/styledistance-adapt/reference-prompts.json \
+  --current-recipe artifacts/qwen-blend/recipe.json --specialist-recipe artifacts/claude-glm/recipe.json \
+  --validation artifacts/pool-adapt/compare/comparison-prompts.json artifacts/pool-adapt/compare/comparison-topics8.json \
+  --output artifacts/pool-adapt/mix-recipe.json
+PYTHONPATH=src .venv/bin/python scripts/prepare_pool_submission.py --username daichongwei06 \
+  --mix-recipe artifacts/pool-adapt/mix-recipe.json --start-recipe artifacts/pool-pretrain/mix-recipe.json \
+  --slug name-that-llm-pool-adapt-submission --title "Name That LLM pool adapt submission" \
+  --output-dir artifacts/pool_adapt_submission
+kaggle kernels push -p artifacts/pool_adapt_submission    # private; version 1
+```
+
+- **Frozen weight:** ¼ incumbent + ¾ stage-2 adapters, the best weight on all rows of the
+  prompt folds (0.6264; see the weight table above).
+- **Limit of the `fitted` check:** 0.7220, the held-out 0.6220 plus 10 points.
+- **The local dry run was repeated with the run's own files** and passed. Both checkpoints'
+  hash checks ran against the real weights.
+
+### Kaggle run (version 1, November 28, 2026)
+
+The private notebook `daichongwei06/name-that-llm-pool-adapt-submission`, version 1,
+completed on a T4 with Internet off in 43.2 minutes. Its output is kept in
+`artifacts/pool_adapt_submission/run/`. Running the notebook submits nothing.
+
+**Both checks passed** on the 4,000 rehearsal rows (2,088 distinct official passages):
+
+| Check | Result | Limit |
+| --- | ---: | ---: |
+| `fitted`: balanced accuracy of the pinned weights on passages they were fitted on | 0.8562 | at least 0.7220 |
+| `reproduce`: predicted class of the stage-1 checkpoint agrees with its recorded scores | 99.875% (5 rows differ) | at least 97% |
+| `reproduce`: mean absolute difference in probability | 0.000017 | at most 0.02 |
+
+- **The reproduction equals the first submission's,** to every digit shown. The scoring path
+  is the one that produced the 0.573 submission.
+- **The run used the frozen recipes and the source in this commit.** The mix recipe, the
+  stage-1 recipe and both incumbent recipes in its output are byte-identical to the local
+  ones, and so are all 20 embedded modules to `src/ntl/`.
+- **The guards behaved as before.** The product inside the MLP peaked at 33,632 and was
+  never bounded; the residual stream was held at the limit from the 7th block on; no NaN
+  occurred.
+
+**Time.** The hidden rerun scores about 4,000 rows; the rehearsal measured that.
+
+| Step | Seconds |
+| --- | ---: |
+| `ntl.ensemble fit` (2,699 rows) | 540 |
+| `ntl.claude_glm fit` | 120 |
+| Incumbent on 4,000 rows | 711 |
+| Stage-2 adapters on 4,000 rows (22 to load, 457 to score) | 480 |
+| Steps 2 to 4 on 4,000 rows | 1,199 |
+| From the first fit to the end of those steps | 1,924 |
+| Stage-1 checkpoint on 4,000 rows, for `reproduce` | 480 |
+
+The hidden rerun needs about 32 minutes against the 9-hour limit. The last row and the
+`fitted` check belong to the rehearsal, which runs only on the small visible test; the scored
+rerun skips it.
+
+**The submission file is the mix.** `submission.parquet` holds the three visible test ids in
+order, and its labels equal the largest entries of ¼ · incumbent + ¾ · adapters, recomputed
+locally from the two saved score tables. On all three rows the mix takes the adapters' label
+and differs from the incumbent's.
+
+**The rehearsal's labels say nothing about the hidden test.** Both halves were fitted on
+those passages: the mix differs from the incumbent on 259 of 4,000 rows and from the
+adapters on 294.
+
+**To submit** (not run; the choice is the owner's):
+
+```sh
+.venv/bin/kaggle competitions submit name-that-llm \
+  -k daichongwei06/name-that-llm-pool-adapt-submission -v 1 -f submission.parquet \
+  -m "Incumbent 1/4 + Qwen adapters 3/4 (Open Pool pretraining, then 2 epochs on the official passages)"
+```
