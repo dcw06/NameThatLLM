@@ -4,8 +4,9 @@ submit it.
 
 The notebook adapts the pool-pretrained adapters to the official passages, one fit per
 partition of the folds file (`python -m ntl.pool_adapt folds`). One process per GPU works
-through the same list of partitions. The starting checkpoint is the one the submitted mix
-recipe pins, by the SHA-256 of its weights.
+through the same list of partitions. The starting checkpoint is pinned by the SHA-256 of its
+weights: the one the submitted mix recipe names, or, for another backbone, a named checkpoint
+of that backbone's pretraining notebook (`--start-kernel` and `--start-progress`).
 """
 
 from __future__ import annotations
@@ -13,12 +14,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import runpy
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-MODEL_KERNEL = "daichongwei06/name-that-llm-qwen-model-input/1"
 DEPENDENCY_KERNEL = "daichongwei06/name-that-llm-neural-wheels/1"
 # Kaggle stops a notebook at 12 hours. Fits still running at this point are stopped, so the
 # finished ones are kept as output.
@@ -119,10 +120,44 @@ if STATUS["failed"] or STATUS["unfinished"]:
 '''
 
 
+def pinned_start(mix_recipe: str | Path, recipe_kind: str, spec: dict, default: bool,
+                 start_kernel: str | None, start_progress: str | Path | None) -> dict:
+    """The checkpoint every fit starts from.
+
+    Without a named start it is the mix recipe's checkpoint, which belongs to the default
+    backbone. A named start is a pretraining notebook and the downloaded `progress.json` of
+    one of its checkpoints, which must have been trained on this backbone's revision.
+    """
+    if (start_kernel is None) != (start_progress is None):
+        raise ValueError("Give the starting kernel and its checkpoint's progress.json together")
+    if start_kernel is None:
+        if not default:
+            raise ValueError("The mix recipe pins a checkpoint of the default backbone; name this backbone's start")
+        recipe = json.loads(Path(mix_recipe).read_text(encoding="utf-8"))
+        if recipe.get("kind") != recipe_kind:
+            raise ValueError("The starting checkpoint is taken from a frozen pool mix recipe")
+        return {key: recipe["checkpoint"][key] for key in ("kernel", "name", "step", "total_steps", "model_sha256")}
+    path = Path(start_progress)
+    progress = json.loads(path.read_text(encoding="utf-8"))
+    name = path.parent.name
+    if not re.fullmatch(r"checkpoint-\d{6}", name) or int(name[-6:]) != progress.get("step"):
+        raise ValueError("The progress file must sit in its checkpoint's folder, checkpoint-NNNNNN")
+    try:
+        revision, weights = progress["identity"]["model_revision"], progress["files"]["model.pt"]
+    except (KeyError, TypeError):
+        raise ValueError("That file is not a checkpoint's progress.json") from None
+    if revision != spec["revision"]:
+        raise ValueError("That checkpoint was trained on another backbone")
+    return {"kernel": start_kernel, "name": name, "step": progress["step"], "total_steps": progress["total_steps"],
+            "model_sha256": weights}
+
+
 def build(username: str, output_dir: str | Path, slug: str, title: str, *,
           folds_path: str | Path = ROOT / "artifacts" / "pool-adapt" / "folds.csv",
           mix_recipe: str | Path = ROOT / "artifacts" / "pool-pretrain" / "mix-recipe.json",
-          partitions: list[str] | None = None, limit_hours: float = LIMIT_HOURS) -> dict:
+          partitions: list[str] | None = None, limit_hours: float = LIMIT_HOURS,
+          backbone: str | None = None, start_kernel: str | None = None,
+          start_progress: str | Path | None = None) -> dict:
     """The stage-2 notebook for the given partitions (default: all of the folds file)."""
     sys.path.insert(0, str(ROOT / "src"))
     from ntl import pool_adapt, pool_submit
@@ -132,10 +167,10 @@ def build(username: str, output_dir: str | Path, slug: str, title: str, *,
     helper = runpy.run_path(str(ROOT / "scripts" / "prepare_blend_submission.py"))
     pool_helper = runpy.run_path(str(ROOT / "scripts" / "prepare_pool_pretrain.py"))
     exporter = runpy.run_path(str(ROOT / "scripts" / "build_kaggle_notebooks.py"))
-    recipe = json.loads(Path(mix_recipe).read_text(encoding="utf-8"))
-    if recipe.get("kind") != pool_submit.RECIPE_KIND:
-        raise ValueError("The starting checkpoint is taken from a frozen pool mix recipe")
-    pinned = {key: recipe["checkpoint"][key] for key in ("kernel", "name", "step", "total_steps", "model_sha256")}
+    backbone = pool_helper["DEFAULT_BACKBONE"] if backbone is None else backbone
+    spec = pool_helper["_backbone"](backbone)
+    pinned = pinned_start(mix_recipe, pool_submit.RECIPE_KIND, spec, backbone == pool_helper["DEFAULT_BACKBONE"],
+                          start_kernel, start_progress)
     helper["_pinned"](pinned["kernel"], "Pretraining kernel")
     folds_text = Path(folds_path).read_bytes().decode("utf-8")
     header = folds_text.splitlines()[0].split(",")
@@ -152,7 +187,7 @@ def build(username: str, output_dir: str | Path, slug: str, title: str, *,
         raise ValueError("Shared dependency cell changed; review the runtime location")
     dependencies = dependencies.replace(original, 'RUNTIME_DIR = Path("/tmp/ntl_env")')
     folds_sha256 = hashlib.sha256(folds_text.encode()).hexdigest()
-    kernel_sources = [MODEL_KERNEL, DEPENDENCY_KERNEL, pinned["kernel"]]
+    kernel_sources = [spec["kernel"], DEPENDENCY_KERNEL, pinned["kernel"]]
     settings = {"PINNED": pinned, "PARTITIONS": partitions, "MAX_RESTARTS": 1, "LIMIT_HOURS": limit_hours,
                 "FOLDS_SHA256": folds_sha256}
     cell = exporter["cell"]
@@ -164,13 +199,13 @@ def build(username: str, output_dir: str | Path, slug: str, title: str, *,
         from `{pinned["name"]}` of `{pinned["kernel"]}` and trains {pool_adapt.EPOCHS} epochs on
         the official passages it does not hold out, at half of stage 1's learning rates. Each
         fold's held-out passages are scored after each epoch; `all` holds nothing out and saves
-        its weights. Attach the competition data, the Qwen snapshot, the neural wheels and the
-        pretraining notebook's output.
+        its weights. Attach the competition data, the {spec["name"]} snapshot, the neural
+        wheels and the pretraining notebook's output.
         '''),
         cell("code", "import time\nNOTEBOOK_STARTED = time.time()\n" + exporter["bootstrap"](sources)),
         cell("code", dependencies),
         cell("code", exporter["DATA_DISCOVERY"]),
-        cell("code", exporter["MODEL_DISCOVERY"]),
+        cell("code", pool_helper["model_discovery"](exporter, backbone)),
         cell("code", helper["GPU_PROBE"]),
         cell("code", "".join(f"{name} = {value!r}\n" for name, value in settings.items())
              + f"FOLDS_CSV = {folds_text!r}\n" + START_DISCOVERY),
@@ -179,6 +214,7 @@ def build(username: str, output_dir: str | Path, slug: str, title: str, *,
     metadata = helper["_metadata"](username, slug, title, gpu=True, internet=False, kernel_sources=kernel_sources)
     return helper["_write"](Path(output_dir).expanduser().absolute(), cells, metadata, exporter, {
         "partitions": partitions, "kernel_sources": kernel_sources, "start": pinned, "folds_sha256": folds_sha256,
+        "backbone": backbone,
         "epochs": pool_adapt.EPOCHS, "changes_from_stage_1": pool_adapt.CHANGES,
         "embedded_modules": sorted(sources)})
 
@@ -193,10 +229,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--mix-recipe", type=Path, default=ROOT / "artifacts" / "pool-pretrain" / "mix-recipe.json")
     parser.add_argument("--partitions", nargs="+", help="default: every partition of the folds file")
     parser.add_argument("--limit-hours", type=float, default=LIMIT_HOURS)
+    parser.add_argument("--backbone", help="a pinned backbone; default: the first member's")
+    parser.add_argument("--start-kernel", help="owner/slug/version of this backbone's pretraining notebook")
+    parser.add_argument("--start-progress", type=Path,
+                        help="the downloaded progress.json of the checkpoint to start from, in its folder")
     args = parser.parse_args(argv)
     try:
         result = build(args.username, args.output_dir, args.slug, args.title, folds_path=args.folds,
-                       mix_recipe=args.mix_recipe, partitions=args.partitions, limit_hours=args.limit_hours)
+                       mix_recipe=args.mix_recipe, partitions=args.partitions, limit_hours=args.limit_hours,
+                       backbone=args.backbone, start_kernel=args.start_kernel, start_progress=args.start_progress)
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
     print(json.dumps(result, indent=2))

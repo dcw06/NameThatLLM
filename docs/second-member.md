@@ -118,7 +118,20 @@ PYTHONPATH=src .venv/bin/python scripts/prepare_pool_pretrain.py --username daic
   --resume-kernel daichongwei06/name-that-llm-pool-pretrain-2-a/1 \
   --micro-batch 16 --step-batches 2 --checkpoint-every 250 --eval-every 1705 \
   --output-dir artifacts/pool_pretrain2_b
+# Stage 2, after session 2: starts from session 2's last checkpoint, named by the
+# progress.json downloaded from its output. Same folds file as the first member.
+PYTHONPATH=src .venv/bin/python scripts/prepare_pool_adapt.py --username daichongwei06 \
+  --backbone mistralai/Mistral-7B-v0.3 \
+  --start-kernel daichongwei06/name-that-llm-pool-pretrain-2-b/1 \
+  --start-progress artifacts/pool-pretrain2/session-b/pool_pretrain/checkpoint-NNNNNN/progress.json \
+  --slug name-that-llm-pool-adapt-2 --title "Name That LLM pool adapt 2" \
+  --output-dir artifacts/pool_adapt2_run
 ```
+
+The stage-2 builder takes the second backbone since November 30, 2026. A dry run against
+session 1's `checkpoint-004100` produced a notebook that attaches the Mistral snapshot and
+pins that checkpoint by the SHA-256 of its weights; it was not pushed. A local test fits a
+four-block Mistral through both stages.
 
 ## Probe (Kaggle T4 x2, November 29, 2026)
 

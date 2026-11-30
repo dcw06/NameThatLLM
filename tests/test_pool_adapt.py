@@ -7,7 +7,12 @@ import shutil
 import numpy as np
 import pandas as pd
 import pytest
-from test_pool_pretrain import CONFIG, run, tiny  # noqa: F401  (shared tiny-Qwen fixture)
+from test_pool_pretrain import (  # noqa: F401  (shared tiny-model fixtures)
+    CONFIG,
+    run,
+    save_mistral,
+    tiny,
+)
 
 from ntl import pool_adapt, pool_adapt_compare, pool_pretrain
 from ntl.constants import LABELS
@@ -157,6 +162,34 @@ def test_a_fit_starts_from_the_pinned_checkpoint_whatever_ran_before(tiny, tmp_p
     with pytest.raises(ValueError, match="Unknown partition"):
         work(tmp_path / "refused", ["prompts-fold0", "prompts-fold7"])
     assert not (tmp_path / "refused").exists()
+
+
+def test_stage_two_fits_the_second_backbone_from_its_own_checkpoint(tiny, tmp_path, monkeypatch):  # noqa: F811
+    official = tiny["official"]
+    model = save_mistral(tmp_path / "mistral")
+    status = pool_pretrain.train(official, tiny["pool"], tiny["manifest"], model, tmp_path / "stage1", CONFIG,
+                                 device="cpu", max_steps=4)
+    start = tmp_path / "stage1" / status["checkpoint"]
+    start_sha256 = pool_pretrain.sha256_file(start / "model.pt")
+    folds = folds_file(official, tmp_path / "folds.csv", prompts=2)
+    folds_sha256 = pool_pretrain.sha256_file(tmp_path / "folds.csv")
+    fitted = pool_adapt.work(official, folds, folds_sha256, ["prompts-fold0"], model, start, start_sha256,
+                             tmp_path / "fits", device="cpu")
+    assert fitted == ["prompts-fold0"]
+    record = json.loads((tmp_path / "fits" / "prompts-fold0" / "fit.json").read_text())
+    assert [entry["epoch"] for entry in record["by_epoch"]] == [1, 2] and record["skipped_steps"] == 0
+    assert record["start"]["model_sha256"] == start_sha256
+    _, held = pool_adapt.partition(folds, "prompts-fold0")
+    ids = official["id"].to_numpy()[held].tolist()
+    scores = [read_probabilities(tmp_path / "fits" / "prompts-fold0" / f"heldout-epoch{epoch}.parquet", ids)
+              for epoch in (1, 2)]
+    assert np.isfinite(scores[1]).all() and not np.allclose(scores[0], scores[1], atol=1e-6)
+    # A snapshot of another revision than the checkpoint's is refused.
+    monkeypatch.setattr(pool_pretrain.neural, "validate_snapshot",
+                        lambda *_, **__: {"repo_id": "synthetic", "revision": "another"})
+    with pytest.raises(ValueError, match="not the revision the checkpoint was trained on"):
+        pool_adapt.work(official, folds, folds_sha256, ["prompts-fold1"], model, start, start_sha256,
+                        tmp_path / "wrong", device="cpu")
 
 
 def fake_fit(run_dir, official, folds, folds_sha256, name, scores_by_epoch, **changes):
