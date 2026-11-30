@@ -8,8 +8,12 @@ from another model family, improve the 0.645 system when it is mixed in?
 public score more than anything else: +14.4 points for pool pretraining and +4.3 for stage 2.
 The scored run uses about 3.9 of its 9 hours, so a second member fits.
 
-**Status.** The probe passed and session 1 of stage 1 is running (launched November 29,
-2026, 23:02 UTC). Stage 1 has not produced a score yet.
+**Status.** Session 1 of stage 1 is finished: 4,100 of 6,819 steps (60% of the pass). At
+its stop the adapters score **0.5353** on the official passages, none of which they were
+trained on. At half of the pass they were 3.5 points behind the first member at the same
+point (0.5115 against 0.5460). The rest of the pass (about 6.5 GPU hours) and stage 2 (about
+4) wait for the owner's weekly GPU quota. Nothing is decided yet: the
+[rule](#what-is-decided-and-how) applies after stage 2.
 
 **References:**
 - the 0.645 system (59116106): 0.6635 with prompts held out, 0.6653 with subject areas held
@@ -107,6 +111,13 @@ PYTHONPATH=src .venv/bin/python scripts/prepare_pool_pretrain.py --username daic
   --micro-batch 16 --step-batches 2 --checkpoint-every 250 --eval-every 1705 \
   --output-dir artifacts/pool_pretrain2_a
 kaggle kernels push -p artifacts/pool_pretrain2_a              # private; session 1
+# Session 2: continues from session 1's checkpoint. Built, not pushed yet.
+PYTHONPATH=src .venv/bin/python scripts/prepare_pool_pretrain.py --username daichongwei06 --mode train \
+  --backbone mistralai/Mistral-7B-v0.3 \
+  --slug name-that-llm-pool-pretrain-2-b --title "Name That LLM pool pretrain 2 b" \
+  --resume-kernel daichongwei06/name-that-llm-pool-pretrain-2-a/1 \
+  --micro-batch 16 --step-batches 2 --checkpoint-every 250 --eval-every 1705 \
+  --output-dir artifacts/pool_pretrain2_b
 ```
 
 ## Probe (Kaggle T4 x2, November 29, 2026)
@@ -144,9 +155,62 @@ longest sampled passages (452 tokens):
   thousand steps; here the largest value is under 2% of the limit. Twelve steps do not show
   what a long pass does.
 
-## Run: session 1 (launched November 29, 2026)
+## Run: session 1 (November 29–30, 2026)
 
-The private notebook `daichongwei06/name-that-llm-pool-pretrain-2-a` (version 1) trains
-from step 0 of 6,819 and stops 9.6 hours after its start. All official passages are scored
-at steps 1,705 and 3,410, if it reaches them, and at the stop. At about 0.28 s per passage
-it should stop near step 3,700, a little over half of the pass.
+The private notebook `daichongwei06/name-that-llm-pool-pretrain-2-a` (version 1) trained
+from step 0 and stopped at its limit, 9.6 hours after its start. The notebook ran 9.69
+hours in all. Its outputs, without the checkpoint's weights, are in
+`artifacts/pool-pretrain2/session-a/`.
+
+| Measure | Session 1 |
+| --- | --- |
+| Steps done | 4,100 of 6,819 (60.1%); 131,200 pool passages seen |
+| Learning rate at the stop | 37.5% of its peak |
+| Training time | 9.33 hours; 0.255 s per passage with both GPUs (median). The first member took 0.22 |
+| Training loss | 2.74 over the first 100 steps, 1.19 over the last 100 |
+| Skipped steps (non-finite gradients) | 3: two by step 160 and one near step 1,540. A run stops itself above 2% of its steps |
+| Largest hidden-state magnitude | 307 at a block's output, 1,134 inside an MLP; the guards act at 64,000 |
+| Bounded elements, NaNs | 0, 0 |
+| Peak memory | 8.2 GiB |
+
+**Official passages, none of them trained on** (all 2,699, scored at each point; the
+balanced accuracy and log loss were recomputed from the saved tables and match):
+
+| Step | Share of the pass | Second member | Log loss | First member | Log loss |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,705 | 25% | 0.4435 | 1.721 | 0.4432 | 1.650 |
+| 3,410 | 50% | 0.5115 | 1.340 | 0.5460 | 1.248 |
+| 4,100 | 60% | **0.5353** | 1.310 | not scored at this step | |
+
+- **Level at a quarter of the pass, 3.5 points behind at half.** The first member went on to
+  0.5746 at three quarters and 0.5942 at its stop.
+- **Recall by class is not settled.** GPT-5.6 Terra's recall is 0.55 at step 3,410 and 0.22
+  at step 4,100.
+- **The hidden states stay far from the limit.** The first member's overflowed float16
+  within its first 750 steps, which is why the guards exist. This backbone's largest value is
+  under 2% of the limit after 4,100 steps.
+
+### Do the two members err differently?
+
+This decides nothing. The second member is unfinished, and the numbers below are computed on
+all 2,699 official passages without folds or an interval. The two members' probabilities are
+averaged with weight `u` on the second, and nothing else is in the mix.
+
+| First member at | Second member at | Same top label | Only first right | Only second right | `u` = 0 | ¼ | ½ | ¾ | 1 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,705 | 1,705 | 52.6% | 13.4% | 13.4% | 0.4432 | 0.4591 | 0.4628 | 0.4557 | 0.4435 |
+| 3,410 | 3,410 | 58.1% | 14.7% | 11.3% | 0.5460 | 0.5578 | 0.5615 | 0.5412 | 0.5115 |
+| 6,380 (its stop) | 4,100 | 61.0% | 15.5% | 9.6% | 0.5942 | 0.5987 | 0.5812 | 0.5623 | 0.5353 |
+
+- **At the same point of training, the equal mix is 1.6 to 2.0 points above the better
+  member.** The two disagree on about four passages in ten.
+- **Against the first member's finished adapters, the 60%-trained second member adds 0.45
+  points at `u` = ¼ and costs 1.3 at ½.** A difference of 0.45 without an interval is not
+  evidence of a gain.
+
+### Next
+
+Session 2 continues from `checkpoint-004100`: 2,719 steps, about 6.5 GPU hours with the
+scoring at step 5,115 and at the end. Its bundle is built
+(`artifacts/pool_pretrain2_b`) and is pushed once the owner's weekly quota has reset.
+Stage 2 follows.
