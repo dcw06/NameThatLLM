@@ -31,13 +31,19 @@ project.
 
 | What | Where | Used here |
 | --- | --- | --- |
-| GLM 5.3 Flash weights, IQ3_XXS, 6 layer segments, 117.6 GB | dataset `jamesliebel/glm53-flash-iq3xxs-segs-mirror` (Z.AI, MIT licence) | Not yet: only at inference |
-| GLM 5.3 weights, IQ3_XXS, 19 layer segments, about 278 GB | datasets `jamesliebel/glm53-iq3xxs-segs-a-mirror` and `-b-mirror` (Z.AI, GLM-5.3 licence) | Not yet: only at inference |
+| GLM 5.3 Flash weights, IQ3_XXS, 6 layer segments, 117.6 GB | dataset `jinghengwu/ntl-flash-iq3xxs-segs` (Z.AI, MIT licence) | Not yet: only at inference |
+| GLM 5.3 weights, IQ3_XXS, 19 layer segments, about 278 GB | datasets `jinghengwu/ntl-glm53-iq3xxs-segs-a` and `-b` (Z.AI, GLM-5.3 licence) | Not yet: only at inference |
 | `ntl-segrun`: llama.cpp b12247 with a patch that runs one layer segment at a time on two T4s | notebook `estopadilla/ntl-glm-prefix-ab` | Not yet: only at inference |
 | Likelihood features of all 2,699 official passages under both models | output of `estopadilla/ntl-glm-prefix-ab`, version 1 (800 passages) and version 2 (the other 1,899) | **Yes: this experiment** |
 | The same features with an earlier prefix | output of `estopadilla/ntl-glm-likelihood-train`, version 3 | Reported only |
 | The recipe: features, member, blend | notebook `estopadilla/0-716-robust-glm-5-3-likelihood-user-prefix` | Followed, see below |
 
+- **The segment datasets changed on December 1, 2026.** Everything below, the check run and
+  submission 59116106 included, read byte copies of them: `jamesliebel/glm53-flash-iq3xxs-segs-mirror`
+  and `jamesliebel/glm53-iq3xxs-segs-a-mirror` / `-b-mirror`. Their owner withdrew the
+  files on November 30, 2026, and each now holds a note only. Notebooks built since read
+  the original uploads named above: the same 25 file names, and the same file counts and
+  total sizes as the copies' descriptions state (117.6, 145.1 and 133.0 GB).
 - **The GLM-5.3 licence** allows use, copying and modification without charge. Its one
   special condition applies to model-as-a-service businesses with revenue above 10 billion
   US dollars.

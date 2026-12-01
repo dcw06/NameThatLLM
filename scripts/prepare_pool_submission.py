@@ -179,7 +179,7 @@ os.chmod(GLM_BIN / "ntl-segrun", 0o755)
 GLM_ENV = dict(RUNTIME_ENV, LD_LIBRARY_PATH=str(Path(binaries[0]).parent / "lib") + ":" + os.environ.get("LD_LIBRARY_PATH", ""))
 
 # One folder of links per model: the same segment may be mounted from more than one place.
-GLM_SEGMENT_DIRS = {}
+GLM_SEGMENT_DIRS, segment_files = {}, {}
 for tag, (pattern, count) in GLM_SEGMENTS.items():
     found = {}
     for path in sorted(glob.glob("/kaggle/input/**/" + pattern, recursive=True)):
@@ -191,6 +191,9 @@ for tag, (pattern, count) in GLM_SEGMENTS.items():
     for name, path in found.items():
         if not (GLM_SEGMENT_DIRS[tag] / name).exists():
             (GLM_SEGMENT_DIRS[tag] / name).symlink_to(path)
+    segment_files[tag] = {name: {"path": path, "bytes": os.path.getsize(path)} for name, path in found.items()}
+# Which files were read, and how large: the datasets are too large to hash here.
+Path("/kaggle/working/glm-segments.json").write_text(json.dumps(segment_files, indent=2))
 GLM_COSTS_PATH = "/kaggle/working/glm-costs.json"
 Path(GLM_COSTS_PATH).write_text(json.dumps(GLM_COSTS))
 print("GLM stage: weight", GLM_RECIPE["weight"], "on the", GLM_RECIPE["cover"], "share with the most probability of",

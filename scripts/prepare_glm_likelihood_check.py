@@ -31,8 +31,10 @@ BINARY_KERNEL = "estopadilla/ntl-glm-prefix-ab/2"
 BINARY_SHA256 = "a9e071e1529b46f2c79b11a1c0466a83e897bfd01bd0d3fc28f3a859626f25b0"
 PAYLOAD_SHA256 = "8e955eb2ef8056a6994ea6ed9ae184f33646f8f50dee037117122c62f0d52b27"
 PAYLOAD_FILES = ("run_pipeline.py", "segio.py", "features.py")
-SEGMENT_DATASETS = ["jamesliebel/glm53-flash-iq3xxs-segs-mirror", "jamesliebel/glm53-iq3xxs-segs-a-mirror",
-                    "jamesliebel/glm53-iq3xxs-segs-b-mirror"]
+# The original uploads. Until November 30, 2026 the pins were byte copies of them
+# (`jamesliebel/glm53-*-mirror`), whose owner then withdrew the files.
+SEGMENT_DATASETS = ["jinghengwu/ntl-flash-iq3xxs-segs", "jinghengwu/ntl-glm53-iq3xxs-segs-a",
+                    "jinghengwu/ntl-glm53-iq3xxs-segs-b"]
 # The settings the public feature tables were computed with.
 SETTINGS = {
     "PREFIX": "[gMASK]<sop><|system|>Reasoning Effort: Low<|user|>{user}<|assistant|><think></think>",
@@ -191,7 +193,7 @@ def build(username: str, output_dir: str | Path, slug: str, title: str, *, train
 
         Everything run here is other participants' public work, pinned by SHA-256: the
         `ntl-segrun` binary and the pipeline scripts of estopadilla, on layer segments
-        mirrored by jamesliebel of Z.AI's open GLM 5.3 weights. Attach the competition data,
+        uploaded by jinghengwu of Z.AI's open GLM 5.3 weights. Attach the competition data,
         the three segment datasets and the output of `{BINARY_KERNEL.rsplit("/", 1)[0]}`.
         '''),
         cell("code", "".join(f"{name} = {value!r}\n" for name, value in settings.items())),
