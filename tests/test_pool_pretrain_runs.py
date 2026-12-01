@@ -41,8 +41,9 @@ def test_training_notebook_is_private_offline_and_pins_pool_and_selection(select
                  selection_dir=selection, micro_batch=32)
     metadata = json.loads((tmp_path / "bundle" / "kernel-metadata.json").read_text())
     assert metadata["is_private"] and metadata["enable_gpu"] and metadata["enable_internet"] is False
-    assert metadata["dataset_sources"] == [pool_pretrain.POOL_DATASET]
-    assert metadata["kernel_sources"] == [helper.MODEL_KERNEL, helper.DEPENDENCY_KERNEL]
+    # The pool comes from the pool-input notebook: Kaggle would attach the dataset's latest version.
+    assert metadata["dataset_sources"] == []
+    assert metadata["kernel_sources"] == [helper.MODEL_KERNEL, helper.DEPENDENCY_KERNEL, helper.POOL_INPUT["kernel"]]
     manifest = json.loads((tmp_path / "bundle" / "bundle-manifest.json").read_text())
     assert manifest["submitted"] is False and manifest["pool_sha256"] == pool_pretrain.POOL_SHA256
     assert manifest["settings"]["MICRO_BATCH"] == 32 and manifest["settings"]["TRAIN_HOURS"] == 11.4
@@ -114,7 +115,8 @@ def test_a_second_backbone_attaches_its_own_snapshot_and_checks_it(selection, tm
     helper.build("example_user", tmp_path / "second", "train", "pool-pretrain2-a", "Pool pretrain 2 a",
                  selection_dir=selection, backbone=other, train_hours=9.5)
     metadata = json.loads((tmp_path / "second" / "kernel-metadata.json").read_text())
-    assert metadata["kernel_sources"] == [helper.BACKBONES[other]["kernel"], helper.DEPENDENCY_KERNEL]
+    assert metadata["kernel_sources"] == [helper.BACKBONES[other]["kernel"], helper.DEPENDENCY_KERNEL,
+                                          helper.POOL_INPUT["kernel"]]
     assert metadata["is_private"] and metadata["enable_internet"] is False
     manifest = json.loads((tmp_path / "second" / "bundle-manifest.json").read_text())
     assert manifest["backbone"] == other and manifest["settings"]["TRAIN_HOURS"] == 9.5
@@ -148,6 +150,27 @@ def test_model_input_notebook_downloads_only_the_pinned_revision(tmp_path):
     assert helper.BACKBONES[other]["kernel"].split("/")[1:] == ["name-that-llm-mistral-model-input", "1"]
     with pytest.raises(ValueError, match="prepare_blend_submission"):
         helper.build_model_input("example_user", tmp_path / "x", helper.DEFAULT_BACKBONE)
+
+
+def test_pool_input_notebook_keeps_the_audited_release_only(tmp_path):
+    assert helper.main(["--username", "example_user", "--mode", "pool-input", "--output-dir", str(tmp_path / "pool")]) == 0
+    metadata = json.loads((tmp_path / "pool" / "kernel-metadata.json").read_text())
+    assert metadata["id"] == "example_user/name-that-llm-open-pool-v17-input"
+    assert metadata["is_private"] and metadata["enable_internet"] and metadata["enable_gpu"] is False
+    assert metadata["kernel_sources"] == metadata["dataset_sources"] == metadata["competition_sources"] == []
+    source = code(tmp_path / "pool")
+    # One version of one public dataset, fetched without credentials. The card's v17 is Kaggle's
+    # version 19. A file with another hash is deleted and the notebook fails.
+    assert f"DATASET, KAGGLE_VERSION = {pool_pretrain.POOL_DATASET!r}, 19" in source
+    assert "?dataset_version_number={KAGGLE_VERSION}&file_name={POOL_FILE}" in source
+    assert f"POOL_SHA256 = {pool_pretrain.POOL_FILE!r}, {pool_pretrain.POOL_SHA256!r}" in source
+    assert source.index("target.unlink()") < source.index("is not the audited file") < source.index("pool_manifest.json")
+    assert "kagglehub" not in source and "Authorization" not in source and "KAGGLE_KEY" not in source
+    manifest = json.loads((tmp_path / "pool" / "bundle-manifest.json").read_text())
+    assert (manifest["pool_release"], manifest["pool_kaggle_version"]) == ("v17", 19)
+    assert manifest["pool_sha256"] == pool_pretrain.POOL_SHA256
+    # The training notebooks attach exactly this notebook.
+    assert helper.POOL_INPUT["kernel"].split("/")[1] == "name-that-llm-open-pool-v17-input"
 
 
 def test_probe_settings_can_be_limited_from_the_command_line(selection, tmp_path, capsys):

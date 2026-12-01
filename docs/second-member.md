@@ -11,9 +11,9 @@ The scored run uses about 3.9 of its 9 hours, so a second member fits.
 **Status.** Session 1 of stage 1 is finished: 4,100 of 6,819 steps (60% of the pass). At
 its stop the adapters score **0.5353** on the official passages, none of which they were
 trained on. At half of the pass they were 3.5 points behind the first member at the same
-point (0.5115 against 0.5460). The rest of the pass (about 6.5 GPU hours) and stage 2 (about
-4) wait for the owner's weekly GPU quota. Nothing is decided yet: the
-[rule](#what-is-decided-and-how) applies after stage 2.
+point (0.5115 against 0.5460). Session 2, the rest of the pass, is running (launched
+December 1, 2026, 04:14 UTC; about 6.5 GPU hours). Stage 2 (about 4 hours) follows it.
+Nothing is decided yet: the [rule](#what-is-decided-and-how) applies after stage 2.
 
 **References:**
 - the 0.645 system (59116106): 0.6635 with prompts held out, 0.6653 with subject areas held
@@ -111,18 +111,24 @@ PYTHONPATH=src .venv/bin/python scripts/prepare_pool_pretrain.py --username daic
   --micro-batch 16 --step-batches 2 --checkpoint-every 250 --eval-every 1705 \
   --output-dir artifacts/pool_pretrain2_a
 kaggle kernels push -p artifacts/pool_pretrain2_a              # private; session 1
-# Session 2: continues from session 1's checkpoint. Built, not pushed yet.
+# The audited pool release: a CPU notebook with Internet on. No GPU time. Needed since the
+# pool's next release of November 30, 2026 (see session 2).
+PYTHONPATH=src .venv/bin/python scripts/prepare_pool_pretrain.py --username daichongwei06 \
+  --mode pool-input --output-dir artifacts/pool_input_v17
+kaggle kernels push -p artifacts/pool_input_v17                # private; version 2
+# Session 2: continues from session 1's checkpoint.
 PYTHONPATH=src .venv/bin/python scripts/prepare_pool_pretrain.py --username daichongwei06 --mode train \
-  --backbone mistralai/Mistral-7B-v0.3 \
+  --backbone mistralai/Mistral-7B-v0.3 --train-hours 7.5 \
   --slug name-that-llm-pool-pretrain-2-b --title "Name That LLM pool pretrain 2 b" \
   --resume-kernel daichongwei06/name-that-llm-pool-pretrain-2-a/1 \
   --micro-batch 16 --step-batches 2 --checkpoint-every 250 --eval-every 1705 \
   --output-dir artifacts/pool_pretrain2_b
+kaggle kernels push -p artifacts/pool_pretrain2_b              # private; session 2 is version 2
 # Stage 2, after session 2: starts from session 2's last checkpoint, named by the
 # progress.json downloaded from its output. Same folds file as the first member.
 PYTHONPATH=src .venv/bin/python scripts/prepare_pool_adapt.py --username daichongwei06 \
   --backbone mistralai/Mistral-7B-v0.3 \
-  --start-kernel daichongwei06/name-that-llm-pool-pretrain-2-b/1 \
+  --start-kernel daichongwei06/name-that-llm-pool-pretrain-2-b/2 \
   --start-progress artifacts/pool-pretrain2/session-b/pool_pretrain/checkpoint-NNNNNN/progress.json \
   --slug name-that-llm-pool-adapt-2 --title "Name That LLM pool adapt 2" \
   --output-dir artifacts/pool_adapt2_run
@@ -221,9 +227,30 @@ averaged with weight `u` on the second, and nothing else is in the mix.
   points at `u` = ¼ and costs 1.3 at ½.** A difference of 0.45 without an interval is not
   evidence of a gain.
 
-### Next
+## Run: session 2 (launched December 1, 2026)
 
-Session 2 continues from `checkpoint-004100`: 2,719 steps, about 6.5 GPU hours with the
-scoring at step 5,115 and at the end. Its bundle is built
-(`artifacts/pool_pretrain2_b`) and is pushed once the owner's weekly quota has reset.
-Stage 2 follows.
+The owner's GPU quota grew by 15 hours on November 30, 2026, so the rest runs in the same
+week.
+
+**The first launch stopped itself after 7.5 minutes** (version 1, 03:57 UTC). The Open Pool
+had a new release the day before, and Kaggle attaches only a dataset's latest version. The
+notebook found a pool file with another hash and refused it, as it is built to. No step was
+trained, and about 0.13 GPU hours were used.
+
+**The audited release is now kept as a notebook's output:**
+- **`daichongwei06/name-that-llm-open-pool-v17-input`** (version 2; CPU, Internet on)
+  downloads the release, checks its SHA-256 and saves the file. Training notebooks attach
+  this output and no longer the dataset.
+- **Kaggle numbers the releases differently from the dataset's card.** The audited file, v17
+  on the card, is version 19 in Kaggle's numbering. Kaggle's version 17 is an older, smaller
+  file. Both were checked by hash.
+- **Two other ways were tried and do not work.** A version number after the dataset's name in
+  `kernel-metadata.json` is ignored: a check notebook that asked for one got the latest
+  file. `kagglehub` refuses to attach a dataset version in a notebook run from the API.
+
+**The second launch** (version 2, 04:14 UTC) attaches that output. It continues from
+session 1's `checkpoint-004100`: 2,719 steps, about 6.5 hours at session 1's pace, with all
+official passages scored at step 5,115 and at the end.
+
+**Its training limit is 7.5 hours, not the usual 11.4.** If the run is slower than session 1
+it stops with a checkpoint and leaves enough of the quota for stage 2.

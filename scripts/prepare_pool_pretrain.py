@@ -9,8 +9,9 @@ the CPU notebook, with Internet on, that saves that backbone's snapshot for the 
 two-process training with a resume. `--mode train` runs the bounded pass itself; with
 `--resume-kernel` it continues an earlier session from that notebook's saved checkpoint.
 
-Every notebook attaches the public Open Pool dataset and refuses any file but the audited one.
-The audited selection (artifacts/pool-pretrain, from `python -m ntl.pool_pretrain manifest`) is
+Every notebook refuses any pool file but the audited one. Kaggle attaches only a dataset's
+latest version, so `--mode pool-input` builds the CPU notebook, with Internet on, that saves the
+audited release of the public Open Pool; the others attach its output. The audited selection (artifacts/pool-pretrain, from `python -m ntl.pool_pretrain manifest`) is
 embedded with its hashes.
 """
 
@@ -37,6 +38,14 @@ BACKBONES = {
                                   "title": "Name That LLM Mistral model input"},
 }
 DEPENDENCY_KERNEL = "daichongwei06/name-that-llm-neural-wheels/1"
+# Kaggle attaches only the latest version of a dataset, and the pool is updated every week or
+# so. The audited release is therefore kept as the output of a pool-input notebook, which
+# downloads that version and checks the file's hash. The release its card calls v17 is version
+# 19 in Kaggle's own numbering (checked by hash on 2026-12-01).
+POOL_INPUT = {"release": "v17", "kaggle_version": 19,
+              "kernel": "daichongwei06/name-that-llm-open-pool-v17-input/2",
+              "slug": "name-that-llm-open-pool-v17-input", "title": "Name That LLM Open Pool v17 input",
+              "folder": "open-pool-v17"}
 # Kaggle stops a notebook at 12 hours. Training stops here; scoring and saving follow.
 TRAIN_HOURS = 11.4
 
@@ -44,7 +53,7 @@ TRAIN_HOURS = 11.4
 POOL = '''\
 pool_candidates = sorted(Path("/kaggle/input").rglob(POOL_FILE))
 if len(pool_candidates) != 1:
-    raise RuntimeError("Attach the Open Pool dataset exactly once; found " + str(pool_candidates))
+    raise RuntimeError("Attach the audited Open Pool release exactly once; found " + str(pool_candidates))
 POOL_PATH = str(pool_candidates[0])
 digest = hashlib.sha256()
 with open(POOL_PATH, "rb") as handle:
@@ -317,6 +326,61 @@ helper_path.unlink()
                              "revision": spec["revision"], "prepare_model_sha256": digest})
 
 
+def build_pool_input(username: str, output_dir: str | Path) -> dict:
+    """CPU notebook with Internet on: the audited release of the Open Pool, checked by hash."""
+    sys.path.insert(0, str(ROOT / "src"))
+    from ntl import pool_pretrain
+
+    helper = runpy.run_path(str(ROOT / "scripts" / "prepare_blend_submission.py"))
+    exporter = runpy.run_path(str(ROOT / "scripts" / "build_kaggle_notebooks.py"))
+    release, version = POOL_INPUT["release"], POOL_INPUT["kaggle_version"]
+    folder, cell = "/kaggle/working/" + POOL_INPUT["folder"], exporter["cell"]
+    cells = [
+        cell("markdown", f'''\
+        # Keep the audited release of the Open Pool
+
+        Run once in a **CPU notebook with Internet on**. It downloads release {release} of
+        the public dataset `{pool_pretrain.POOL_DATASET}` (CC BY-SA 4.0; version {version} in
+        Kaggle's numbering), checks the SHA-256 of `{pool_pretrain.POOL_FILE}` and saves the
+        file under `{folder}`. Kaggle attaches only a dataset's latest version, so the offline
+        training notebooks attach this notebook's output instead of the dataset.
+        '''),
+        cell("code", f'''\
+        import hashlib
+        import json
+        import urllib.request
+        from pathlib import Path
+
+        DATASET, KAGGLE_VERSION = {pool_pretrain.POOL_DATASET!r}, {version}
+        POOL_FILE, POOL_SHA256 = {pool_pretrain.POOL_FILE!r}, {pool_pretrain.POOL_SHA256!r}
+        # A public file: the request carries no credentials.
+        URL = (f"https://www.kaggle.com/api/v1/datasets/download/{{DATASET}}"
+               f"?dataset_version_number={{KAGGLE_VERSION}}&file_name={{POOL_FILE}}")
+        folder = Path({folder!r})
+        folder.mkdir(parents=True)
+        target, digest = folder / POOL_FILE, hashlib.sha256()
+        with urllib.request.urlopen(URL, timeout=120) as response, open(target, "wb") as handle:
+            for block in iter(lambda: response.read(1 << 20), b""):
+                handle.write(block)
+                digest.update(block)
+        if digest.hexdigest() != POOL_SHA256:
+            target.unlink()
+            raise RuntimeError(f"Version {{KAGGLE_VERSION}} of the pool is not the audited file: " + digest.hexdigest())
+        manifest = {{"dataset": DATASET, "release": {release!r}, "kaggle_version": KAGGLE_VERSION, "file": POOL_FILE,
+                    "sha256": POOL_SHA256, "bytes": target.stat().st_size, "license": "CC BY-SA 4.0"}}
+        (folder / "pool_manifest.json").write_text(json.dumps(manifest, indent=2) + chr(10))
+        print(json.dumps(manifest, indent=2))
+        '''),
+    ]
+    metadata = helper["_metadata"](username, POOL_INPUT["slug"], POOL_INPUT["title"], gpu=False, internet=True,
+                                   kernel_sources=[])
+    metadata["competition_sources"] = []
+    return helper["_write"](Path(output_dir).expanduser().absolute(), cells, metadata, exporter,
+                            {"purpose": "audited Open Pool release", "pool_dataset": pool_pretrain.POOL_DATASET,
+                             "pool_release": release, "pool_kaggle_version": version,
+                             "pool_sha256": pool_pretrain.POOL_SHA256})
+
+
 def _selection(directory: Path) -> tuple[str, str]:
     sys.path.insert(0, str(ROOT / "src"))
     from ntl import pool_pretrain
@@ -350,7 +414,7 @@ def build(username: str, output_dir: str | Path, mode: str, slug: str, title: st
     if "ntl/pool_pretrain.py" not in sources:
         raise ValueError("The pool pretraining module must exist before export")
     sources = needed_sources(sources)
-    kernel_sources = [spec["kernel"], DEPENDENCY_KERNEL]
+    kernel_sources = [spec["kernel"], DEPENDENCY_KERNEL, POOL_INPUT["kernel"]]
     if resume_kernel is not None:
         kernel_sources.append(helper["_pinned"](resume_kernel, "Earlier session kernel"))
     selection_text, excluded_text = _selection(Path(selection_dir))
@@ -379,7 +443,7 @@ def build(username: str, output_dir: str | Path, mode: str, slug: str, title: st
         passages of the public Open Pool (`{manifest["pool_dataset"]}`, CC BY-SA 4.0; its 70
         sources are CC BY 4.0, CC BY-SA 4.0 or CC0). No official passage is trained on; every
         official passage is scored afterwards. Attach the competition data, the model snapshot,
-        the neural wheels and the Open Pool dataset.
+        the neural wheels and the pool-input notebook's output.
         '''),
         cell("code", "import time\nNOTEBOOK_STARTED = time.time()\n" + exporter["bootstrap"](sources)),
         cell("code", dependencies),
@@ -396,19 +460,19 @@ def build(username: str, output_dir: str | Path, mode: str, slug: str, title: st
         cell("code", TRAIN_RUN if mode == "train" else PROBE_RUN),
     ]
     metadata = helper["_metadata"](username, slug, title, gpu=True, internet=False, kernel_sources=kernel_sources)
-    metadata["dataset_sources"] = [manifest["pool_dataset"]]
     return helper["_write"](Path(output_dir).expanduser().absolute(), cells, metadata, exporter, {
         "mode": mode, "backbone": backbone, "settings": settings, "kernel_sources": kernel_sources,
-        "dataset_sources": metadata["dataset_sources"], "pool_sha256": manifest["pool_sha256"],
+        "pool_dataset": manifest["pool_dataset"], "pool_release": POOL_INPUT["release"],
+        "pool_sha256": manifest["pool_sha256"],
         "selected_rows": manifest["selected_rows"], "selected_ids_sha256": manifest["selected_ids_sha256"]})
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--username", required=True)
-    parser.add_argument("--mode", choices=("model-input", "probe", "train"), required=True)
+    parser.add_argument("--mode", choices=("model-input", "pool-input", "probe", "train"), required=True)
     parser.add_argument("--backbone", choices=sorted(BACKBONES), default=DEFAULT_BACKBONE)
-    parser.add_argument("--slug", help="Not for model-input, whose notebook name is fixed")
+    parser.add_argument("--slug", help="Not for model-input or pool-input, whose notebook names are fixed")
     parser.add_argument("--title")
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--selection-dir", type=Path, default=ROOT / "artifacts" / "pool-pretrain")
@@ -425,7 +489,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--changed", nargs="*", default=[],
                         help="Configuration fields that deliberately differ from the resumed checkpoint")
     args = parser.parse_args(argv)
-    if args.mode != "model-input" and not (args.slug and args.title):
+    if args.mode in ("probe", "train") and not (args.slug and args.title):
         parser.error("--slug and --title are required for a probe or training notebook")
     groups = [] if args.skip_benchmark else None
     if args.benchmark_settings:
@@ -433,6 +497,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.mode == "model-input":
             result = build_model_input(args.username, args.output_dir, args.backbone)
+        elif args.mode == "pool-input":
+            result = build_pool_input(args.username, args.output_dir)
         else:
             result = build(args.username, args.output_dir, args.mode, args.slug, args.title,
                            selection_dir=args.selection_dir, micro_batch=args.micro_batch,

@@ -27,6 +27,11 @@ covers stage 1. Stage 2 is a later experiment that starts from these adapters.
   `source_dataset` and `source_license` columns).
 - **Labels are the publishers' claims.** The pool does not re-verify which model wrote a
   passage.
+- **Later releases are not used.** The pool had a new release on 2026-11-30 (v18 on its
+  card). Kaggle attaches only a dataset's latest version, so since 2026-12-01 the notebooks
+  attach the output of `daichongwei06/name-that-llm-open-pool-v17-input`, which downloads
+  this release (version 19 in Kaggle's own numbering) and checks the hash above. See
+  [second-member.md](second-member.md#run-session-2-launched-december-1-2026).
 
 **Rows generated through the Kaggle Benchmarks proxy.** The pool flags 89,750 rows as
 generated through that proxy, 22,941 of them after 2026-10-28. Its card reports the hosts'
