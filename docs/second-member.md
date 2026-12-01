@@ -12,8 +12,9 @@ The scored run uses about 3.9 of its 9 hours, so a second member fits.
 quarter of the adapters' share given to the second member, the 0.645 system goes from
 0.6635 to **0.6739** with prompts held out (+1.04 points, 95% interval +0.22 to +1.85) and
 from 0.6687 to **0.6709** with subject areas held out (+0.22, interval −0.52 to +1.00). See
-the [result](#result-december-1-2026). The [submission notebook](#submission-notebook) is
-built and its private run was launched on December 1, 2026, 15:54 UTC. Nothing is submitted.
+the [result](#result-december-1-2026). The [submission notebook](#submission-notebook) ran
+privately on December 1, 2026 and passed every check (version 2). It is not submitted:
+that is the owner's decision.
 
 **References:**
 - the 0.645 system (59116106): 0.6635 with prompts held out, 0.6653 with subject areas held
@@ -512,7 +513,62 @@ because NF4 needs CUDA, and so was the GLM binary. The hash checks of all four c
 the combination of the two members, the mix, both members' checks, the GLM stage and the
 submission check ran for real from the embedded source, and passed.
 
-**Expected time.** The 0.645 notebook's private run took 137 minutes. The second member adds
-three scoring passes on Mistral in the visible run (the test, the 4,000-row rehearsal and
-the stage-1 check), so about 3 hours are expected. A scored rerun has one pass more than
-before, about 20 minutes on top of the 3.9 hours it needed.
+### Private run (December 1, 2026)
+
+**Version 1 stopped after three minutes** (pushed 15:54 UTC), in the GLM stage's setup:
+"Expected 6 flash segments; found 0". The three datasets that held the GLM segments had
+been withdrawn by their owner the day before. The second member's inputs were all found
+and verified before the stop. The GLM stage now reads the original uploads; see the
+[note in its source list](glm-likelihood.md#source).
+
+**Version 2** (pushed 16:05 UTC) waited 2 hours 10 minutes in Kaggle's queue and then ran
+160 minutes on a T4 with Internet off. Its output is in
+`artifacts/two_member_submission/run/`. All six embedded recipes equal the frozen files.
+
+| Check | Result |
+| --- | --- |
+| The first member's fit knows the official passages (4,000 copies) | Balanced accuracy 0.8562, limit 0.7220. The 0.645 notebook measured the same 0.8562 |
+| The scoring path reproduces the first member's stage-1 scores | Same top label on 99.875%, limit 97% |
+| The second member's fit knows the official passages | **0.9458**, limit 0.7124 |
+| The scoring path reproduces the second member's stage-1 scores | Same top label on **100%**; mean difference 0.00001 |
+| GLM stage on the rehearsal | 400 passages scored under both models (223 distinct) |
+| Guard: the GLM member's top label agrees with the recorded one | 91.5%, limit 70%. With the withdrawn copies: 91.3% |
+| Guard: mean difference in the GLM member's probabilities | 0.0070, limit 0.02. With the withdrawn copies: 0.0070 |
+| GLM segment files read | 25, from the three original datasets; every size equals the public listing (117.6 and 278.1 GB) |
+| `submission.parquet` | 3 rows, the test's ids in order, valid labels |
+
+- **The original segment datasets give the features the withdrawn copies gave.** Both
+  guards land where they did in the 0.645 notebook's run.
+- **On the rehearsal the two members name the same class on 86.7% of the copies,** and the
+  combined adapters differ from the first member alone on 257 of 4,000. Both were fitted
+  on these passages, so this says nothing about new text.
+- **The hidden-state guards never act on the second backbone** (largest value 307), and
+  bound about 127,000 elements on the first, as in its own runs.
+- **The rehearsal is not an estimate of the score.** Every part of the system was fitted
+  on the passages it scores.
+
+**Time.** The second member scores 4,000 passages in 608 seconds and loads in 45; the first
+needs 490 and 23.
+
+| Part of a scored rerun on about 4,000 passages | Seconds |
+| --- | ---: |
+| Setup and fitting the incumbent | about 870 |
+| Incumbent, both members and the mix on the test (as measured on the rehearsal) | about 2,040 |
+| GLM stage on 2,000 passages | about 11,400 |
+| **Total** | **about 14,300 (4.0 hours of the 9 allowed)** |
+
+**Not established:**
+- **Why the segment copies were withdrawn.** If a ruling of the host on these model
+  weights was the reason, it would concern every submission with a GLM stage, the 0.645
+  one included. Discussion 752084 has still not been read directly for this project.
+- **That the gain carries to the leaderboard.** Offline it is +1.04 points on one split
+  and +0.22 on the other. A public study found that identical code varies by up to 1.2
+  points between submissions, so one public score cannot confirm a gain of this size.
+
+To submit version 2 (the owner's step):
+
+```sh
+.venv/bin/kaggle competitions submit name-that-llm \
+  -k daichongwei06/name-that-llm-two-member-submission -v 2 -f submission.parquet \
+  -m "0.645 system with a second adapter member on Mistral-7B-v0.3 at a quarter of the adapters' share"
+```
