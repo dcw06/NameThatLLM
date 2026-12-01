@@ -8,12 +8,11 @@ from another model family, improve the 0.645 system when it is mixed in?
 public score more than anything else: +14.4 points for pool pretraining and +4.3 for stage 2.
 The scored run uses about 3.9 of its 9 hours, so a second member fits.
 
-**Status.** Session 1 of stage 1 is finished: 4,100 of 6,819 steps (60% of the pass). At
-its stop the adapters score **0.5353** on the official passages, none of which they were
-trained on. At half of the pass they were 3.5 points behind the first member at the same
-point (0.5115 against 0.5460). Session 2, the rest of the pass, is running (launched
-December 1, 2026, 04:14 UTC; about 6.5 GPU hours). Stage 2 (about 4 hours) follows it.
-Nothing is decided yet: the [rule](#what-is-decided-and-how) applies after stage 2.
+**Status.** Stage 1 is finished: the whole pass, in two sessions. The adapters score
+**0.5950** on the official passages, none of which they were trained on. The first member
+scored 0.5942 at its stop, 94% of the way through the same pass. Stage 2 is running
+(launched December 1, 2026, 10:18 UTC; about 3.5 GPU hours). Nothing is decided yet: the
+[rule](#what-is-decided-and-how) applies after stage 2.
 
 **References:**
 - the 0.645 system (59116106): 0.6635 with prompts held out, 0.6653 with subject areas held
@@ -129,9 +128,10 @@ kaggle kernels push -p artifacts/pool_pretrain2_b              # private; sessio
 PYTHONPATH=src .venv/bin/python scripts/prepare_pool_adapt.py --username daichongwei06 \
   --backbone mistralai/Mistral-7B-v0.3 \
   --start-kernel daichongwei06/name-that-llm-pool-pretrain-2-b/2 \
-  --start-progress artifacts/pool-pretrain2/session-b/pool_pretrain/checkpoint-NNNNNN/progress.json \
+  --start-progress artifacts/pool-pretrain2/session-b/pool_pretrain/checkpoint-006819/progress.json \
   --slug name-that-llm-pool-adapt-2 --title "Name That LLM pool adapt 2" \
-  --output-dir artifacts/pool_adapt2_run
+  --limit-hours 5.5 --output-dir artifacts/pool_adapt2_run
+kaggle kernels push -p artifacts/pool_adapt2_run               # private; version 1
 ```
 
 The stage-2 builder takes the second backbone since November 30, 2026. A dry run against
@@ -211,9 +211,10 @@ balanced accuracy and log loss were recomputed from the saved tables and match):
 
 ### Do the two members err differently?
 
-This decides nothing. The second member is unfinished, and the numbers below are computed on
-all 2,699 official passages without folds or an interval. The two members' probabilities are
-averaged with weight `u` on the second, and nothing else is in the mix.
+This decides nothing. The second member is unfinished here, and the numbers below are
+computed on all 2,699 official passages without folds or an interval. The two members'
+probabilities are averaged with weight `u` on the second, and nothing else is in the mix.
+[Session 2](#the-two-members-after-stage-1) has the same table for the finished pass.
 
 | First member at | Second member at | Same top label | Only first right | Only second right | `u` = 0 | ¼ | ½ | ¾ | 1 |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -227,7 +228,7 @@ averaged with weight `u` on the second, and nothing else is in the mix.
   points at `u` = ¼ and costs 1.3 at ½.** A difference of 0.45 without an interval is not
   evidence of a gain.
 
-## Run: session 2 (launched December 1, 2026)
+## Run: session 2 (December 1, 2026)
 
 The owner's GPU quota grew by 15 hours on November 30, 2026, so the rest runs in the same
 week.
@@ -252,5 +253,77 @@ trained, and about 0.13 GPU hours were used.
 session 1's `checkpoint-004100`: 2,719 steps, about 6.5 hours at session 1's pace, with all
 official passages scored at step 5,115 and at the end.
 
-**Its training limit is 7.5 hours, not the usual 11.4.** If the run is slower than session 1
-it stops with a checkpoint and leaves enough of the quota for stage 2.
+**Its training limit was 7.5 hours, not the usual 11.4,** so that a slow run would stop with
+a checkpoint and leave enough of the quota for stage 2. The limit was not reached.
+
+### Result
+
+The notebook finished the pass and ran 5.99 hours in all. Its outputs, without the
+checkpoints' weights, are in `artifacts/pool-pretrain2/session-b/`.
+
+| Measure | Session 2 | Whole pass |
+| --- | --- | --- |
+| Steps | 4,100 to 6,819 | 6,819; every selected pool passage seen once |
+| Training time | 5.66 hours; 0.236 s per passage (median) | 14.99 hours. The estimate was about 17 |
+| Training loss | 1.20 over the first 100 steps, 1.01 over the last 100 | 2.74 at the start |
+| Skipped steps (non-finite gradients) | 1, near step 4,270 | 4 of 6,819 |
+| Largest hidden-state magnitude | 310 at a block's output, 1,145 inside an MLP | The guards act at 64,000 |
+| Bounded elements, NaNs | 0, 0 | 0, 0 |
+| Peak memory | 8.2 GiB | 8.2 GiB |
+
+- **The resume is continuous.** The first 100 steps after the resume have a training loss of
+  1.20, against 1.19 for the last 100 of session 1, and the learning rate continues its
+  schedule from 37% of its peak to zero.
+- **The final checkpoint is `checkpoint-006819`.** Its weights have the SHA-256
+  `86ab257197dca42cb29ea8c41a7db14d4b3aada86dde29566001d9bebe9744b7`, which stage 2 checks
+  before it starts.
+
+**Official passages over the pass** (all 2,699, none trained on; session 2's two scores were
+recomputed from the saved tables and match):
+
+| Step | Share of the pass | Second member | Log loss | First member | Log loss |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,705 | 25% | 0.4435 | 1.721 | 0.4432 | 1.650 |
+| 3,410 | 50% | 0.5115 | 1.340 | 0.5460 | 1.248 |
+| 5,115 | 75% | 0.5587 | 1.195 | 0.5746 | 1.126 |
+| 6,380 | 94% | not scored at this step | | 0.5942 (its stop) | 1.088 |
+| 6,819 | 100% | **0.5950** | 1.097 | not trained this far | |
+
+- **The second member ends level with the first: 0.5950 against 0.5942.** The first stopped
+  439 steps earlier, so the two are not compared at the same point. At three quarters of the
+  pass the second was 1.6 points behind.
+- **Its log loss is slightly worse** (1.097 against 1.088).
+- **Recall by class still moves between scorings.** Gemini 3.6 Flash is at 0.34 at step
+  5,115 and 0.67 at the end.
+
+### The two members after stage 1
+
+This decides nothing: no folds, no interval, and stage 2 changes both members. It is the
+table of [session 1](#do-the-two-members-err-differently) for the later points.
+
+| First member at | Second member at | Same top label | Only first right | Only second right | `u` = 0 | ¼ | ½ | ¾ | 1 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 5,115 | 5,115 | 66.9% | 11.7% | 10.1% | 0.5746 | 0.5828 | 0.5905 | 0.5724 | 0.5587 |
+| 6,380 (its stop) | 6,819 (its end) | 72.6% | 8.9% | 9.0% | 0.5942 | 0.6064 | 0.6079 | 0.6094 | 0.5950 |
+
+- **The finished members disagree on 27% of the passages,** and each is right alone about as
+  often as the other (8.9% and 9.0%).
+- **Any mix of the two is 1.1 to 1.4 points above the better member.** The 0.645 system adds
+  the incumbent and the GLM stage to the first member, so this is not the gain to expect
+  there.
+- **Largest differences in recall, second minus first:** GLM 5.3 +0.09 (0.28 against 0.19),
+  GPT-5.6 Luna +0.06, Gemini 3.7 Flash −0.10, GPT-5.6 Terra −0.09. Each class has about
+  150 passages.
+
+## Stage 2 (launched December 1, 2026)
+
+The private notebook `daichongwei06/name-that-llm-pool-adapt-2` (version 1, pushed 10:18
+UTC) runs the [first member's stage 2](pool-adapt.md#design) on this backbone: two epochs on
+the official passages, 11 fits (five folds of each split and one on all passages), each
+starting from `checkpoint-006819`.
+
+- **Its fits stop 5.5 hours after its start,** not the usual 10.5. The first member's run
+  took 3.24 hours, and a passage costs about 1.1 times as much here. About 9.6 hours of the
+  owner's GPU quota were left before it, counted from the run times recorded here.
+- **No score exists yet.** The [rule](#what-is-decided-and-how) is applied when the run is
+  done.
