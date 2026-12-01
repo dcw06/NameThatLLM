@@ -90,6 +90,56 @@ The owner had 11 hours of GPU time left for the week when this was planned.
 - **Also reported, deciding nothing:** the second member alone, `u` by fold, recall by
   class, and how often the two members agree.
 
+### How the rule is computed
+
+Written on December 1, 2026, while stage 2 was running and before any of its scores was
+read. The rule above left three things open; `ntl.second_member` settles them as follows.
+
+- **"As submitted" is the GLM stage at its submitted weight, 1.0, in every fold.** The stage
+  acts on the half of each fold to which the candidate's mix gives the most GLM probability.
+  Its member is refit in each training fold, as in its own
+  [comparison](glm-likelihood.md#results-november-28-2026). Only `u` is chosen.
+- **A fold's `u` is the one with the best balanced accuracy of the whole candidate,** GLM
+  stage included, on the other folds. Ties keep the smaller `u`.
+- **The reference is the same computation at `u` = 0,** so candidate and reference are
+  compared passage by passage. It reproduces the recorded scores of the 0.645 system
+  exactly.
+
+| Split | Reference in the rule | Quoted above | Why they differ |
+| --- | ---: | ---: | --- |
+| Prompts held out | 0.6635 | 0.6635 | |
+| Subject areas held out | 0.6687 | 0.6653 | The 0.6653 let each fold choose its GLM weight, and one fold chose 0.5. The submission uses 1.0 everywhere |
+
+On the subject-area split the candidate is therefore compared with 0.6687, the higher of
+the two numbers.
+
+```sh
+PUBLIC=artifacts/glm-likelihood/public
+PYTHONPATH=src .venv/bin/python -m ntl.second_member compare --train data/raw/train.csv \
+  --folds artifacts/pool-adapt/folds.csv --split prompts \
+  --reference artifacts/styledistance-adapt/reference-prompts.json \
+  --first-scores artifacts/pool-adapt/compare/adapted-prompts-epoch2.parquet \
+  --stage-2-comparison artifacts/pool-adapt/compare/comparison-prompts.json \
+  --mix-recipe artifacts/pool-adapt/mix-recipe.json \
+  --second-runs artifacts/pool-adapt2/run/pool_adapt \
+  --second-start artifacts/pool-pretrain2/session-b/pool_pretrain/checkpoint-006819/progress.json \
+  --glm-recipe artifacts/glm-likelihood/recipe.json \
+  --glm-comparison artifacts/glm-likelihood/compare/comparison-prompts.json \
+  --flash $PUBLIC/ntl-glm-prefix-ab-v1/out/flash_features.csv $PUBLIC/ntl-glm-prefix-ab-v2/out/flash_features.csv \
+  --glm53 $PUBLIC/ntl-glm-prefix-ab-v1/out/glm53_features.csv $PUBLIC/ntl-glm-prefix-ab-v2/out/glm53_features.csv \
+  --output-dir artifacts/pool-adapt2/compare
+# Subject areas: --split topics8, reference-topics8.json, adapted-topics8-epoch2.parquet and
+#   both comparison-topics8.json files.
+PYTHONPATH=src .venv/bin/python -m ntl.second_member decide \
+  --comparisons artifacts/pool-adapt2/compare/comparison-prompts.json \
+                artifacts/pool-adapt2/compare/comparison-topics8.json \
+  --output artifacts/pool-adapt2/compare/decision.json
+```
+
+The first command refuses a second member whose stage 2 used another recipe, other folds or
+another pool selection than the first member's, or that did not start from the named
+checkpoint.
+
 ### Commands
 
 ```sh
