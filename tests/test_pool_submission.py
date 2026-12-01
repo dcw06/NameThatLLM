@@ -298,3 +298,134 @@ def test_a_glm_recipe_of_another_system_or_without_its_inputs_is_refused(tmp_pat
         glm["glm_recipe"].write_text(json.dumps(changed))
         with pytest.raises(ValueError, match=message):
             build(name, **glm)
+
+
+SECOND_BACKBONE = "mistralai/Mistral-7B-v0.3"
+SECOND_ADAPT_KERNEL = "example_user/name-that-llm-pool-adapt-2/1"
+SECOND_POOL_KERNEL = "example_user/name-that-llm-pool-pretrain-2-b/2"
+
+
+def pair_recipe(directory: Path, mix: Path, glm_recipe: Path, **changes) -> Path:
+    """A frozen pair recipe for this mix and this GLM stage, with a second member on Mistral."""
+    from ntl import neural
+
+    revision = neural.BACKBONES[SECOND_BACKBONE]["revision"]
+    recipe = {"kind": "pool-pair-recipe", "u": 0.25,
+              "mix_recipe_sha256": hashlib.sha256(mix.read_bytes()).hexdigest(),
+              "glm_recipe_sha256": hashlib.sha256(glm_recipe.read_bytes()).hexdigest(),
+              "checkpoint": {"kernel": SECOND_ADAPT_KERNEL, "name": "all", "stage": 2, "model_sha256": "a" * 64,
+                             "model_revision": revision, "start": {"name": "checkpoint-000099", "model_sha256": "b" * 64}},
+              "start": {"kernel": SECOND_POOL_KERNEL, "name": "checkpoint-000099", "step": 99, "total_steps": 99,
+                        "model_sha256": "b" * 64, "model_revision": revision, "official_scores_sha256": "9" * 64},
+              "check": {"kind": "fitted-passages", "heldout_balanced_accuracy": 0.61, "margin": 0.1,
+                        "min_balanced_accuracy": 0.71}, **changes}
+    (directory / "pair.json").write_text(json.dumps(recipe))
+    return directory / "pair.json"
+
+
+def test_a_pair_recipe_adds_the_second_member_on_its_backbone_and_its_checks(tmp_path, monkeypatch):
+    import re
+    import runpy
+
+    from ntl import neural
+
+    current, specialist, mix, start = adapted_recipes(tmp_path / "recipes")
+    glm = glm_inputs(tmp_path / "recipes", mix, monkeypatch)
+    pair = pair_recipe(tmp_path / "recipes", mix, glm["glm_recipe"])
+    helper.build("example_user", tmp_path / "bundle", current, specialist, mix, styledistance_kernel=STYLE_KERNEL,
+                 start_recipe=start, slug="pair-submission", title="Pair submission", pair_recipe=pair, **glm)
+    pool_helper = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts" / "prepare_pool_pretrain.py"))
+    snapshot_kernel = pool_helper["BACKBONES"][SECOND_BACKBONE]["kernel"]
+    metadata = json.loads((tmp_path / "bundle" / "kernel-metadata.json").read_text())
+    assert metadata["is_private"] and metadata["enable_gpu"] and metadata["enable_internet"] is False
+    assert metadata["kernel_sources"][-6:] == [ADAPT_KERNEL, POOL_KERNEL, helper.GLM_PINS["BINARY_KERNEL"],
+                                               snapshot_kernel, SECOND_ADAPT_KERNEL, SECOND_POOL_KERNEL]
+    manifest = json.loads((tmp_path / "bundle" / "bundle-manifest.json").read_text())
+    assert manifest["pair_recipe_sha256"] == hashlib.sha256(pair.read_bytes()).hexdigest()
+    assert manifest["second_member"]["u"] == 0.25 and manifest["second_member"]["backbone"] == SECOND_BACKBONE
+    assert manifest["second_member"]["checkpoint"] == {"kernel": SECOND_ADAPT_KERNEL, "name": "all", "stage": 2,
+                                                       "model_sha256": "a" * 64}
+    assert manifest["second_member"]["start"]["model_sha256"] == "b" * 64
+    assert manifest["second_member"]["check"]["min_balanced_accuracy"] == 0.71
+    assert manifest["checkpoint"]["model_sha256"] == "f" * 64 and "ntl/pair_submit.py" in manifest["embedded_modules"]
+    cells = code(tmp_path / "bundle")
+    source = "\n".join(cells)
+    assert "PAIR_RECIPE_PATH = '/kaggle/working/pair-recipe.json'" in source and manifest["pair_recipe_sha256"] in source
+    # Each backbone's snapshot is found by its own pinned revision, under its own name.
+    first_model = next(cell for cell in cells if cell.startswith("# Attach the Qwen3-8B-Base snapshot"))
+    second_model = next(cell for cell in cells if "SECOND_MODEL_DIR = None" in cell)
+    assert neural.BACKBONES[SECOND_BACKBONE]["revision"] in second_model and SECOND_BACKBONE in second_model
+    assert not re.search(r"(?<!SECOND_)\bMODEL_DIR\b", second_model) and "qwen" not in second_model.lower()
+    assert "SECOND_MODEL_DIR" not in first_model and cells.index(first_model) < cells.index(second_model)
+    # A checkpoint is chosen among the attached ones of its name by its hash: both members have an `all` fit.
+    discovery = next(cell for cell in cells if "def attached(pinned):" in cell)
+    assert 'if file_sha256(path / "model.pt") == pinned["model_sha256"]' in discovery
+    second = cells[cells.index(discovery) + 1]
+    assert 'SECOND_CHECKPOINT_DIR = str(attached(PAIR_RECIPE["checkpoint"]))' in second
+    assert 'SECOND_START_DIR = str(attached(PAIR_RECIPE["start"]))' in second
+    assert 'PAIR_RECIPE["start"]["official_scores_sha256"]' in second
+    # Scoring: the first member, the second on its backbone, the two at the frozen share, the mix, the GLM stage.
+    scoring = source[source.index("def score_and_mix"):source.index("# The incumbent is refit on every official row")]
+    order = [scoring.index(marker) for marker in (
+        '"--checkpoint", CHECKPOINT_DIR, "--recipe", MIX_RECIPE_PATH',
+        '"--output", str(directory / "first_probabilities.parquet")',
+        '"ntl.pair_submit", ["score", "--test", test, "--model-path", SECOND_MODEL_DIR',
+        '"--checkpoint", SECOND_CHECKPOINT_DIR, "--recipe", PAIR_RECIPE_PATH',
+        '"ntl.pair_submit", ["combine"', '"--output", str(directory / "pool_probabilities.parquet")',
+        '"ntl.pool_submit", ["mix"', '"--pool", str(directory / "pool_probabilities.parquet")',
+        "glm_stage(test, directory, submission)")]
+    assert order == sorted(order) and scoring.count("pool_probabilities.parquet") == 2
+    # Visible run only: both members' fits must know their passages, and both scoring paths must
+    # reproduce their stage-1 checkpoints.
+    rehearsal = cells[-1]
+    guarded = rehearsal[rehearsal.index(f"if len(test_rows) < {helper.REHEARSAL_BELOW_ROWS}:"):]
+    order = [guarded.index(marker) for marker in (
+        "score_and_mix(str(rehearsal_path), rehearsal_dir",
+        '"ntl.pool_submit", ["fitted", "--scores", str(rehearsal_dir / "first_probabilities.parquet")',
+        '"--checkpoint", START_DIR, "--recipe", START_RECIPE_PATH', '"ntl.pool_submit", ["reproduce"',
+        '"ntl.pair_submit", ["fitted", "--scores", str(rehearsal_dir / "second_probabilities.parquet")',
+        '"ntl.pair_submit", ["score", "--start"', '"--model-path", SECOND_MODEL_DIR, "--checkpoint", SECOND_START_DIR',
+        '"ntl.pair_submit", ["reproduce"', '"--recorded", SECOND_RECORDED_SCORES, "--recipe", PAIR_RECIPE_PATH')]
+    assert order == sorted(order) and '"second_probabilities_profile.json"' in guarded
+    assert "/kaggle/working/second-fitted.json" in guarded and "/kaggle/working/second-reproduction.json" in guarded
+    assert rehearsal.rstrip().endswith("print(json.dumps(REHEARSAL, indent=2))")
+    assert (tmp_path / "bundle" / "main.ipynb").stat().st_size < 720_000
+    # Without a pair recipe nothing of the second member is in the notebook.
+    helper.build("example_user", tmp_path / "single", current, specialist, mix, styledistance_kernel=STYLE_KERNEL,
+                 start_recipe=start, **glm)
+    single = "\n".join(code(tmp_path / "single"))
+    assert "pair_submit" not in single and "SECOND_" not in single and "first_probabilities" not in single
+
+
+def test_a_pair_recipe_of_another_system_or_on_the_first_backbone_is_refused(tmp_path, monkeypatch):
+    from ntl import neural
+
+    current, specialist, mix, start = adapted_recipes(tmp_path / "recipes")
+    glm = glm_inputs(tmp_path / "recipes", mix, monkeypatch)
+    pair = pair_recipe(tmp_path / "recipes", mix, glm["glm_recipe"])
+    recipe = json.loads(pair.read_text())
+
+    def build(name, **options):
+        return helper.build("example_user", tmp_path / name, current, specialist, mix,
+                            styledistance_kernel=STYLE_KERNEL, **options)
+
+    # The pair recipe needs the stage-2 mix recipe and the GLM likelihood recipe it was frozen for.
+    with pytest.raises(ValueError, match="frozen for a stage-2 mix recipe and a GLM likelihood recipe"):
+        build("a", start_recipe=start, pair_recipe=pair)
+    for name, changed, message in (
+            ("b", dict(recipe, mix_recipe_sha256="0" * 64), "frozen for another mix recipe or GLM"),
+            ("c", dict(recipe, glm_recipe_sha256="0" * 64), "frozen for another mix recipe or GLM"),
+            ("d", dict(recipe, u=0.0), "gives the second member a share"),
+            ("e", dict(recipe, kind="pool-mix-recipe"), "gives the second member a share"),
+            ("f", dict(recipe, check={"kind": "other"}), "pins a stage-2 fit, its stage-1 start"),
+            ("g", dict(recipe, start=dict(recipe["start"], model_sha256="c" * 64)), "pins a stage-2 fit, its stage-1 start"),
+            ("h", dict(recipe, checkpoint=dict(recipe["checkpoint"], model_revision=neural.MODEL_REVISION)),
+             "pinned backbone other than the first member's"),
+            ("i", dict(recipe, checkpoint=dict(recipe["checkpoint"], model_revision="unknown")),
+             "pinned backbone other than the first member's"),
+            ("j", dict(recipe, checkpoint=dict(recipe["checkpoint"], kernel="example_user/pool-adapt-2")),
+             "owner/slug/version")):
+        pair.write_text(json.dumps(changed))
+        with pytest.raises(ValueError, match=message):
+            build(name, start_recipe=start, pair_recipe=pair, **glm)
+    assert not any((tmp_path / name).exists() for name in "abcdefghij")

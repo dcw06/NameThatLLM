@@ -125,12 +125,16 @@ def freeze_recipe(official: pd.DataFrame, pool_only: np.ndarray, incumbent: np.n
             "validation": validation or {}, **(provenance or {})}
 
 
+def pinned_checkpoint(saved: dict) -> bool:
+    """Whether a record names a checkpoint's weights, configuration and backbone snapshot."""
+    return {"model_sha256", "config", "kernel", "name", "model_revision"} <= set(saved)
+
+
 def _checked_recipe(recipe: dict) -> dict:
     checkpoint = recipe.get("checkpoint") or {}
     if (recipe.get("schema_version") != 1 or recipe.get("kind") != RECIPE_KIND
             or recipe.get("labels") != list(LABELS) or recipe.get("weight") not in MIX_WEIGHTS
-            or checkpoint.get("model_revision") != neural.MODEL_REVISION
-            or not {"model_sha256", "config", "kernel", "name"} <= set(checkpoint)):
+            or checkpoint.get("model_revision") != neural.MODEL_REVISION or not pinned_checkpoint(checkpoint)):
         raise ValueError("Unsupported pool mix recipe")
     return recipe
 
@@ -138,7 +142,15 @@ def _checked_recipe(recipe: dict) -> dict:
 def score(texts: list[str], model_path: str | Path, checkpoint_dir: str | Path, recipe: dict,
           scratch: str | Path, device: str = "cuda:0") -> tuple[np.ndarray, dict]:
     """Pool-only class probabilities for every text, from the checkpoint the recipe pins."""
-    saved = _checked_recipe(recipe)["checkpoint"]
+    return score_checkpoint(texts, model_path, checkpoint_dir, _checked_recipe(recipe)["checkpoint"], scratch, device)
+
+
+def score_checkpoint(texts: list[str], model_path: str | Path, checkpoint_dir: str | Path, saved: dict,
+                     scratch: str | Path, device: str = "cuda:0") -> tuple[np.ndarray, dict]:
+    """Class probabilities for every text from one pinned checkpoint, on the backbone
+    snapshot it was trained on."""
+    if not pinned_checkpoint(saved):
+        raise ValueError("The record does not pin a checkpoint")
     weights = Path(checkpoint_dir) / "model.pt"
     if sha256_file(weights) != saved["model_sha256"]:
         raise ValueError("The checkpoint is not the one the recipe was frozen for")

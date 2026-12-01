@@ -67,12 +67,13 @@ def file_sha256(path):
     return digest.hexdigest()
 
 def attached(pinned):
-    """The one attached directory with this checkpoint's name, holding exactly its weights."""
-    candidates = sorted(path.parent for path in Path("/kaggle/input").rglob(pinned["name"] + "/model.pt"))
-    if len(candidates) != 1:
-        raise RuntimeError("Attach the output of " + pinned["kernel"] + " exactly once; found " + str(candidates))
-    if file_sha256(candidates[0] / "model.pt") != pinned["model_sha256"]:
-        raise RuntimeError("The attached checkpoint of " + pinned["kernel"] + " is not the pinned one")
+    """The attached directory with this checkpoint's name that holds exactly its weights.
+    Another notebook's checkpoint may have the same name; the hash decides."""
+    named = sorted(path.parent for path in Path("/kaggle/input").rglob(pinned["name"] + "/model.pt"))
+    candidates = [path for path in named if file_sha256(path / "model.pt") == pinned["model_sha256"]]
+    if not candidates:
+        raise RuntimeError("Attach the output of " + pinned["kernel"] + ": none of " + str(named)
+                           + " holds the pinned weights")
     return candidates[0]
 
 CHECKPOINT_DIR = str(attached(PINNED))
@@ -84,6 +85,68 @@ if file_sha256(RECORDED_SCORES) != START_RECIPE["official_scores_sha256"]:
 print("Pinned stage-2 fit:", CHECKPOINT_DIR, "| started from", START_DIR, "at step", START["step"])
 '''
 
+
+# A second member (docs/second-member.md): its backbone snapshot is found by the cell before.
+PAIR_DISCOVERY = '''\
+# The second member: its fit on every official passage and the stage-1 checkpoint that fit
+# started from, both pinned by the pair recipe.
+PAIR_RECIPE = json.loads(PAIR_RECIPE_JSON)
+SECOND_CHECKPOINT_DIR = str(attached(PAIR_RECIPE["checkpoint"]))
+SECOND_START_DIR = str(attached(PAIR_RECIPE["start"]))
+SECOND_RECORDED_SCORES = str(Path(SECOND_START_DIR).parent / f"official-step{PAIR_RECIPE['start']['step']:06d}.parquet")
+if file_sha256(SECOND_RECORDED_SCORES) != PAIR_RECIPE["start"]["official_scores_sha256"]:
+    raise RuntimeError("The second member's recorded official scores are not the ones the pair recipe pins")
+print("Second member:", SECOND_CHECKPOINT_DIR, "| started from", SECOND_START_DIR, "| share", PAIR_RECIPE["u"])
+'''
+
+# In score_and_mix the first member's scores take another name, and the adapters' scores are
+# the two members at the frozen share.
+ONE_MEMBER = '''\
+                                    "--checkpoint", CHECKPOINT_DIR, "--recipe", MIX_RECIPE_PATH,
+                                    "--output", str(directory / "pool_probabilities.parquet"),
+                                    "--device", "cuda:0"])
+'''
+TWO_MEMBERS = '''\
+                                    "--checkpoint", CHECKPOINT_DIR, "--recipe", MIX_RECIPE_PATH,
+                                    "--output", str(directory / "first_probabilities.parquet"),
+                                    "--device", "cuda:0"])
+    # The second member, on its own backbone, and then the two at the frozen share.
+    run_runtime("ntl.pair_submit", ["score", "--test", test, "--model-path", SECOND_MODEL_DIR,
+                                    "--checkpoint", SECOND_CHECKPOINT_DIR, "--recipe", PAIR_RECIPE_PATH,
+                                    "--output", str(directory / "second_probabilities.parquet"),
+                                    "--device", "cuda:0"])
+    run_runtime("ntl.pair_submit", ["combine", "--test", test,
+                                    "--first", str(directory / "first_probabilities.parquet"),
+                                    "--second", str(directory / "second_probabilities.parquet"),
+                                    "--recipe", PAIR_RECIPE_PATH,
+                                    "--output", str(directory / "pool_probabilities.parquet")])
+'''
+ONE_MEMBER_PROFILES = '("incumbent_profile.json", "pool_probabilities_profile.json", "submission_profile.json")'
+TWO_MEMBER_PROFILES = ('("incumbent_profile.json", "first_probabilities_profile.json", '
+                       '"second_probabilities_profile.json",\n'
+                       '                 "pool_probabilities_profile.json", "submission_profile.json")')
+ONE_MEMBER_FITTED = '["fitted", "--scores", str(rehearsal_dir / "pool_probabilities.parquet"),'
+TWO_MEMBER_FITTED = '["fitted", "--scores", str(rehearsal_dir / "first_probabilities.parquet"),'
+
+# The first member's two checks again, for the second member on its backbone.
+PAIR_CHECKS = '''\
+    # 3. The second member's fit knows the official passages.
+    run_runtime("ntl.pair_submit", ["fitted", "--scores", str(rehearsal_dir / "second_probabilities.parquet"),
+                                    "--sources", str(rehearsal_dir / "sources.csv"), "--train", TRAIN,
+                                    "--recipe", PAIR_RECIPE_PATH, "--output", "/kaggle/working/second-fitted.json"])
+    # 4. This scoring path gives its stage-1 checkpoint the scores that checkpoint's run recorded.
+    run_runtime("ntl.pair_submit", ["score", "--start", "--test", str(rehearsal_path),
+                                    "--model-path", SECOND_MODEL_DIR, "--checkpoint", SECOND_START_DIR,
+                                    "--recipe", PAIR_RECIPE_PATH,
+                                    "--output", str(rehearsal_dir / "second_start_probabilities.parquet"),
+                                    "--device", "cuda:0"])
+    shutil.copy(rehearsal_dir / "second_start_probabilities_profile.json",
+                kept / "second_start_probabilities_profile.json")
+    run_runtime("ntl.pair_submit", ["reproduce", "--scores", str(rehearsal_dir / "second_start_probabilities.parquet"),
+                                    "--sources", str(rehearsal_dir / "sources.csv"),
+                                    "--recorded", SECOND_RECORDED_SCORES, "--recipe", PAIR_RECIPE_PATH,
+                                    "--output", "/kaggle/working/second-reproduction.json"])
+'''
 
 # The GLM likelihood stage: public binary, scripts and model segments, each pinned.
 GLM_SETUP = '''\
@@ -288,13 +351,16 @@ def build(username: str, output_dir: str | Path, current_recipe: str | Path, spe
           mix_recipe: str | Path, *, styledistance_kernel: str = STYLEDISTANCE_KERNEL,
           slug: str = SUBMISSION_SLUG, title: str = "Name That LLM pool mix submission",
           start_recipe: str | Path | None = None, glm_recipe: str | Path | None = None,
-          glm_payload: str | Path | None = None, glm_costs: str | Path | None = None) -> dict:
+          glm_payload: str | Path | None = None, glm_costs: str | Path | None = None,
+          pair_recipe: str | Path | None = None) -> dict:
     """GPU notebook with Internet off: refit the incumbent, score with the pinned adapters, mix.
 
     A mix recipe for a stage-2 fit also needs the frozen stage-1 recipe of the checkpoint that
     fit started from: its recorded scores check the scoring path. A GLM likelihood recipe adds
     that stage after the mix; it needs the public payload and the measured costs of the two
-    models (fixed seconds and seconds per passage).
+    models (fixed seconds and seconds per passage). A pair recipe (ntl.pair_submit) splits the
+    adapters' share with a second member on another backbone; it is frozen for one stage-2
+    mix recipe and one GLM likelihood recipe, and both must be given.
     """
     exporter = runpy.run_path(str(ROOT / "scripts" / "build_kaggle_notebooks.py"))
     helper = runpy.run_path(str(ROOT / "scripts" / "prepare_blend_submission.py"))
@@ -364,12 +430,38 @@ def build(username: str, output_dir: str | Path, current_recipe: str | Path, spe
                         "GLM_DEADLINE_HOURS": GLM_DEADLINE_HOURS, "GLM_PAYLOAD": base64.b64encode(payload).decode()}
     elif glm_payload is not None or glm_costs is not None:
         raise ValueError("Only a GLM likelihood recipe takes a payload and costs")
+    pair = None
+    if pair_recipe is not None:
+        if not adapted or glm is None:
+            raise ValueError("A pair recipe is frozen for a stage-2 mix recipe and a GLM likelihood recipe")
+        texts["pair"] = Path(pair_recipe).read_text(encoding="utf-8")
+        pair = json.loads(texts["pair"])
+        if pair.get("kind") != "pool-pair-recipe" or not 0 < pair.get("u", 0) <= 1:
+            raise ValueError("Expected a frozen pool pair recipe that gives the second member a share")
+        if (pair["mix_recipe_sha256"] != hashlib.sha256(texts["mix"].encode()).hexdigest()
+                or pair["glm_recipe_sha256"] != hashlib.sha256(texts["glm"].encode()).hexdigest()):
+            raise ValueError("The pair recipe was frozen for another mix recipe or GLM likelihood recipe")
+        member, member_start = pair["checkpoint"], pair["start"]
+        if (member.get("stage") != 2 or (pair.get("check") or {}).get("kind") != "fitted-passages"
+                or member_start["model_sha256"] != member["start"]["model_sha256"]):
+            raise ValueError("A pair recipe pins a stage-2 fit, its stage-1 start and the fitted-passages check")
+        backbones = [name for name in pool_helper["BACKBONES"]
+                     if pool_helper["_backbone"](name)["revision"] == member["model_revision"]]
+        if len(backbones) != 1 or backbones[0] == pool_helper["DEFAULT_BACKBONE"]:
+            raise ValueError("The second member must be on a pinned backbone other than the first member's")
+        member_spec = pool_helper["_backbone"](backbones[0])
+        member_discovery = re.sub(r"\bMODEL_DIR\b", "SECOND_MODEL_DIR",
+                                  pool_helper["model_discovery"](exporter, backbones[0]))
+        pair_kernels = [helper["_pinned"](member_spec["kernel"], "Second backbone kernel"),
+                        helper["_pinned"](member["kernel"], "Second adapter kernel"),
+                        helper["_pinned"](member_start["kernel"], "Second pretraining kernel")]
     sources = exporter["package_sources"]()
     if "ntl/pool_submit.py" not in sources:
         raise ValueError("The pool submission module must exist before export")
     # Kaggle rejects a notebook that embeds the whole package: keep what these commands import.
     needed = {}
-    for module in ("ensemble", "claude_glm", "pool_submit") + (("glm_stage",) if glm else ()):
+    for module in ("ensemble", "claude_glm", "pool_submit") + (("glm_stage",) if glm else ()) + (
+            ("pair_submit",) if pair else ()):
         needed.update(pool_helper["needed_sources"](sources, module))
     dependencies = exporter["dependency_cell"](neural=True)
     original = 'RUNTIME_DIR = Path("/kaggle/working/ntl_env")'
@@ -406,6 +498,24 @@ def build(username: str, output_dir: str | Path, current_recipe: str | Path, spe
         other participants' public binary, scripts and model segments, and adds a frozen
         logistic regression on those likelihoods at weight {glm["weight"]}. `glm-stage/` holds
         its report, feature tables and logs.'''
+    rehearsal = REHEARSAL + (ADAPTED_CHECKS if adapted else REPRODUCTION)
+    if pair:
+        for old, new, where in ((ONE_MEMBER, TWO_MEMBERS, "scoring"), (ONE_MEMBER_PROFILES, TWO_MEMBER_PROFILES, "rehearsal"),
+                                (ONE_MEMBER_FITTED, TWO_MEMBER_FITTED, "rehearsal")):
+            text = fit_and_predict if where == "scoring" else rehearsal
+            if text.count(old) != 1:
+                raise ValueError("The scoring or rehearsal cell changed; review where the second member enters")
+            if where == "scoring":
+                fit_and_predict = text.replace(old, new)
+            else:
+                rehearsal = text.replace(old, new)
+        rehearsal += PAIR_CHECKS
+        closing += f'''
+        The adapters' share is split with a second member: the same adapters and head on
+        {member_spec["name"]}, pretrained and adapted the same way (`{member["name"]}` of
+        `{pair_kernels[1]}`, pinned by hash). The adapters' probabilities are
+        `(1 - u) * first + u * second` with `u = {pair["u"]}` frozen beforehand.
+        `second-fitted.json` and `second-reproduction.json` record its two checks.'''
     cell = exporter["cell"]
     cells = [
         cell("markdown", f'''\
@@ -413,7 +523,8 @@ def build(username: str, output_dir: str | Path, current_recipe: str | Path, spe
 
         Offline submission notebook. Attach the official competition data and the pinned
         input notebooks (Qwen snapshot, StyleDistance snapshot, neural wheels, and
-        {" and ".join(f"`{kernel}`" for kernel in pool_kernels)}). Select **GPU T4 x2** and
+        {" and ".join(f"`{kernel}`" for kernel in pool_kernels + (pair_kernels if pair else []))}).
+        Select **GPU T4 x2** and
         **Internet off**.
 
         Two systems score the current `test.csv`. The incumbent (CPU + frozen Qwen3-8B-Base
@@ -427,21 +538,24 @@ def build(username: str, output_dir: str | Path, current_recipe: str | Path, spe
         cell("code", dependencies),
         cell("code", exporter["DATA_DISCOVERY"]),
         cell("code", exporter["MODEL_DISCOVERY"]),
+        *([cell("code", member_discovery)] if pair else []),
         cell("code", specialist_helper["STYLEDISTANCE_DISCOVERY"]),
         cell("code", _embedded("RECIPE", texts["current"]) + _embedded("SPECIALIST_RECIPE", texts["specialist"])
              + _embedded("MIX_RECIPE", texts["mix"])
              + (_embedded("START_RECIPE", texts["start"]) if adapted else "")
              + (_embedded("GLM_RECIPE", texts["glm"]) if glm else "")
+             + (_embedded("PAIR_RECIPE", texts["pair"]) if pair else "")
              + "print('Blend weight:', json.loads(RECIPE_JSON)['weight'],\n"
                "      '| specialist weight:', json.loads(SPECIALIST_RECIPE_JSON)['weight'],\n"
                "      '| mix weight:', json.loads(MIX_RECIPE_JSON)['weight'])\n"),
         cell("code", ADAPTED_DISCOVERY if adapted else CHECKPOINT_DISCOVERY),
+        *([cell("code", PAIR_DISCOVERY)] if pair else []),
         *([cell("code", "".join(f"{name} = {value!r}\n" for name, value in glm_settings.items()) + GLM_SETUP)]
           if glm else []),
         cell("code", helper["GPU_PROBE"]),
         cell("code", fit_and_predict),
         cell("code", exporter["SUBMISSION_CHECK"]),
-        cell("code", REHEARSAL + (ADAPTED_CHECKS if adapted else REPRODUCTION) + REHEARSAL_END),
+        cell("code", rehearsal + REHEARSAL_END),
         cell("markdown", '''\
         Submit this saved version's `submission.parquet`. `submission_profile.json` records how
         many rows the mix changed from either system; `scores/` holds both systems' profiles,
@@ -454,6 +568,8 @@ def build(username: str, output_dir: str | Path, current_recipe: str | Path, spe
                       styledistance_kernel, *pool_kernels]
     if glm:
         kernel_sources.append(GLM_PINS["BINARY_KERNEL"])
+    if pair:
+        kernel_sources += pair_kernels
     metadata = helper["_metadata"](username, slug, title, gpu=True, internet=False, kernel_sources=kernel_sources)
     if glm:
         metadata["dataset_sources"] = list(GLM_PINS["SEGMENT_DATASETS"])
@@ -469,6 +585,12 @@ def build(username: str, output_dir: str | Path, current_recipe: str | Path, spe
         "kernel", "name", "step", "total_steps", "model_sha256")
     extra = {"start_recipe_sha256": hashlib.sha256(texts["start"].encode()).hexdigest(),
              "check": mix["check"]} if adapted else {}
+    if pair:
+        extra["pair_recipe_sha256"] = hashlib.sha256(texts["pair"].encode()).hexdigest()
+        extra["second_member"] = {
+            "u": pair["u"], "backbone": member_spec["repo_id"], "check": pair["check"],
+            "checkpoint": {key: member[key] for key in ("kernel", "name", "stage", "model_sha256")},
+            "start": {key: member_start[key] for key in ("kernel", "name", "step", "total_steps", "model_sha256")}}
     return helper["_write"](Path(output_dir).expanduser().absolute(), cells, metadata, exporter, {
         "current_recipe_sha256": hashlib.sha256(texts["current"].encode()).hexdigest(),
         "specialist_recipe_sha256": hashlib.sha256(texts["specialist"].encode()).hexdigest(),
@@ -491,6 +613,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--glm-payload", type=Path, help="with --glm-recipe: the public pipeline payload")
     parser.add_argument("--glm-costs", type=Path,
                         help="with --glm-recipe: JSON of fixed and per_passage seconds for flash and glm53")
+    parser.add_argument("--pair-recipe", type=Path,
+                        help="with --start-recipe and --glm-recipe: split the adapters' share with a second member")
     parser.add_argument("--slug", default=SUBMISSION_SLUG)
     parser.add_argument("--title", default="Name That LLM pool mix submission")
     args = parser.parse_args(argv)
@@ -498,7 +622,7 @@ def main(argv: list[str] | None = None) -> int:
         result = build(args.username, args.output_dir, args.current_recipe, args.specialist_recipe,
                        args.mix_recipe, styledistance_kernel=args.styledistance_kernel, slug=args.slug,
                        title=args.title, start_recipe=args.start_recipe, glm_recipe=args.glm_recipe,
-                       glm_payload=args.glm_payload, glm_costs=args.glm_costs)
+                       glm_payload=args.glm_payload, glm_costs=args.glm_costs, pair_recipe=args.pair_recipe)
     except (ValueError, OSError, KeyError) as exc:
         parser.error(str(exc))
     print(json.dumps(result, indent=2))
