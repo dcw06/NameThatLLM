@@ -12,7 +12,8 @@ The scored run uses about 3.9 of its 9 hours, so a second member fits.
 quarter of the adapters' share given to the second member, the 0.645 system goes from
 0.6635 to **0.6739** with prompts held out (+1.04 points, 95% interval +0.22 to +1.85) and
 from 0.6687 to **0.6709** with subject areas held out (+0.22, interval −0.52 to +1.00). See
-the [result](#result-december-1-2026). A submission notebook follows; nothing is submitted.
+the [result](#result-december-1-2026). The [submission notebook](#submission-notebook) is
+built and its private run was launched on December 1, 2026, 15:54 UTC. Nothing is submitted.
 
 **References:**
 - the 0.645 system (59116106): 0.6635 with prompts held out, 0.6653 with subject areas held
@@ -452,3 +453,66 @@ decide):
   stage decides, move by +0.7 each.
 - **Gemini 3.7 Flash is where the second member is furthest behind the first:** 0.400
   alone, against 0.533.
+
+## Submission notebook
+
+The rule is met, so the candidate is built into a notebook. The notebook is the 0.645
+system's ([glm-likelihood.md](glm-likelihood.md#submission-notebook-private-run-november-29-2026)) with one change: the
+adapters' probabilities are `¾ first + ¼ second` instead of the first member's alone. The
+incumbent, the mix weight (¾) and the GLM stage are the same frozen recipes.
+
+| Part | Where it comes from |
+| --- | --- |
+| The second member's share, `u` = ¼ | Best on all rows with prompts held out (0.6739), the split that also chose the mix weight and the GLM weight. Every fold of both splits chose it too |
+| Its weights | The `all` fit of `daichongwei06/name-that-llm-pool-adapt-2/1`, SHA-256 `df3c06b3…911a` |
+| Its backbone | The Mistral-7B-v0.3 snapshot of `daichongwei06/name-that-llm-mistral-model-input/1` |
+| The pair recipe | `artifacts/pool-adapt2/pair-recipe.json`. It names the mix recipe and the GLM recipe it was frozen for, and the builder refuses any other |
+
+**Checks in the visible run.** Each stops the notebook, so a failed run cannot be submitted.
+The first two are the first member's, unchanged; the last two repeat them for the second
+member on its backbone:
+
+| Check | Limit |
+| --- | --- |
+| The first member's fit knows the official passages | Balanced accuracy at least 0.7220 on 4,000 copies |
+| The scoring path reproduces the first member's stage-1 scores | Same top label on at least 97% |
+| The second member's fit knows the official passages | At least 0.7124: its held-out 0.6124 plus 10 points |
+| The scoring path reproduces the second member's stage-1 scores (`checkpoint-006819`) | Same top label on at least 97% |
+| The GLM stage's features reproduce the member's recorded probabilities | As before |
+
+- **Two attached notebooks now hold a fit called `all`.** A checkpoint is therefore chosen
+  among the attached ones of its name by the SHA-256 of its weights.
+- **The weights were hashed on this machine, not loaded.** Both hashes equal the ones the
+  training runs recorded.
+
+```sh
+PYTHONPATH=src .venv/bin/python -m ntl.pair_submit freeze --train data/raw/train.csv \
+  --checkpoint artifacts/pool-adapt2/run/pool_adapt/all --kernel daichongwei06/name-that-llm-pool-adapt-2/1 \
+  --start artifacts/pool-pretrain2/session-b/pool_pretrain/checkpoint-006819 \
+  --start-kernel daichongwei06/name-that-llm-pool-pretrain-2-b/2 \
+  --start-scores artifacts/pool-pretrain2/session-b/pool_pretrain/official-step006819.parquet \
+  --comparison artifacts/pool-adapt2/compare/comparison-prompts.json \
+  --decision artifacts/pool-adapt2/compare/decision.json \
+  --mix-recipe artifacts/pool-adapt/mix-recipe.json --glm-recipe artifacts/glm-likelihood/recipe.json \
+  --output artifacts/pool-adapt2/pair-recipe.json
+PYTHONPATH=src .venv/bin/python scripts/prepare_pool_submission.py --username daichongwei06 \
+  --mix-recipe artifacts/pool-adapt/mix-recipe.json --start-recipe artifacts/pool-pretrain/mix-recipe.json \
+  --glm-recipe artifacts/glm-likelihood/recipe.json \
+  --glm-payload artifacts/glm-likelihood/public/v1-payload.tar.gz \
+  --glm-costs artifacts/glm-likelihood/costs.json \
+  --pair-recipe artifacts/pool-adapt2/pair-recipe.json \
+  --slug name-that-llm-two-member-submission --title "Name That LLM two member submission" \
+  --output-dir artifacts/two_member_submission
+kaggle kernels push -p artifacts/two_member_submission           # private; version 1
+```
+
+**Local dry run.** The notebook's own cells ran against a fake `/kaggle` tree that links the
+real weight files and recipes. The model-scoring commands were replaced by stand-ins,
+because NF4 needs CUDA, and so was the GLM binary. The hash checks of all four checkpoints,
+the combination of the two members, the mix, both members' checks, the GLM stage and the
+submission check ran for real from the embedded source, and passed.
+
+**Expected time.** The 0.645 notebook's private run took 137 minutes. The second member adds
+three scoring passes on Mistral in the visible run (the test, the 4,000-row rehearsal and
+the stage-1 check), so about 3 hours are expected. A scored rerun has one pass more than
+before, about 20 minutes on top of the 3.9 hours it needed.
