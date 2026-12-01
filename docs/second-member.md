@@ -8,11 +8,11 @@ from another model family, improve the 0.645 system when it is mixed in?
 public score more than anything else: +14.4 points for pool pretraining and +4.3 for stage 2.
 The scored run uses about 3.9 of its 9 hours, so a second member fits.
 
-**Status.** Stage 1 is finished: the whole pass, in two sessions. The adapters score
-**0.5950** on the official passages, none of which they were trained on. The first member
-scored 0.5942 at its stop, 94% of the way through the same pass. Stage 2 is running
-(launched December 1, 2026, 10:18 UTC; about 3.5 GPU hours). Nothing is decided yet: the
-[rule](#what-is-decided-and-how) applies after stage 2.
+**Status.** Both stages are done, and the [rule](#what-is-decided-and-how) is met. With a
+quarter of the adapters' share given to the second member, the 0.645 system goes from
+0.6635 to **0.6739** with prompts held out (+1.04 points, 95% interval +0.22 to +1.85) and
+from 0.6687 to **0.6709** with subject areas held out (+0.22, interval −0.52 to +1.00). See
+the [result](#result-december-1-2026). A submission notebook follows; nothing is submitted.
 
 **References:**
 - the 0.645 system (59116106): 0.6635 with prompts held out, 0.6653 with subject areas held
@@ -365,15 +365,90 @@ table of [session 1](#do-the-two-members-err-differently) for the later points.
   GPT-5.6 Luna +0.06, Gemini 3.7 Flash −0.10, GPT-5.6 Terra −0.09. Each class has about
   150 passages.
 
-## Stage 2 (launched December 1, 2026)
+## Stage 2 (December 1, 2026)
 
-The private notebook `daichongwei06/name-that-llm-pool-adapt-2` (version 1, pushed 10:18
-UTC) runs the [first member's stage 2](pool-adapt.md#design) on this backbone: two epochs on
-the official passages, 11 fits (five folds of each split and one on all passages), each
-starting from `checkpoint-006819`.
+The private notebook `daichongwei06/name-that-llm-pool-adapt-2` (version 1) runs the
+[first member's stage 2](pool-adapt.md#design) on this backbone: two epochs on the official
+passages, 11 fits (five folds of each split and one on all passages), each starting from
+`checkpoint-006819`. It was pushed at 10:18 UTC, waited about an hour in Kaggle's queue, and
+then ran 4.28 hours with Internet off. Its outputs are in `artifacts/pool-adapt2/run/`.
 
-- **Its fits stop 5.5 hours after its start,** not the usual 10.5. The first member's run
-  took 3.24 hours, and a passage costs about 1.1 times as much here. About 9.6 hours of the
-  owner's GPU quota were left before it, counted from the run times recorded here.
-- **No score exists yet.** The [rule](#what-is-decided-and-how) is applied when the run is
-  done.
+| Measure | Second member | First member |
+| --- | --- | --- |
+| Fits finished | 11 of 11, in one attempt | 11 of 11, in one attempt |
+| Time per fold fit | 32 to 43 minutes | 24 to 32 minutes |
+| Skipped steps per fit (non-finite gradients) | 1 or 2 | 0 |
+| Hidden-state elements bounded by the guards, per fold fit | 0 | 111,000 to 152,000 |
+| Training loss, first and second epoch | about 1.25, then 0.38 | about 1.13, then 0.60 |
+
+- **Its fits were to stop 5.5 hours after the start,** not the usual 10.5, to protect the
+  GPU quota. They needed 4.28.
+- **The second member fits the training passages more closely** (0.38 against 0.60 in the
+  second epoch) and scores lower on held-out ones (below).
+
+## Result (December 1, 2026)
+
+Out-of-fold balanced accuracy on all 2,699 official passages, from `ntl.second_member`
+([how the rule is computed](#how-the-rule-is-computed)). Changes are in points, by paired
+prompt bootstrap (150 prompts, 10,000 resamples, seed 2026):
+
+| System | Prompts held out | Subject areas held out |
+| --- | ---: | ---: |
+| First member alone | 0.6220 | 0.6264 |
+| Second member alone, after one epoch | 0.5724 | 0.5786 |
+| Second member alone, after two epochs | 0.6124 | 0.6064 |
+| Equal mix of the two members | 0.6353 | 0.6316 |
+| Reference: the 0.645 system (`u` = 0) | 0.6635 | 0.6687 |
+| **Candidate** (`u` from the other folds) | **0.6739** | **0.6709** |
+| Change | **+1.04** | +0.22 |
+| 95% interval | +0.22 to +1.85 | −0.52 to +1.00 |
+| `u` by fold | ¼ in all five | ¼ in all five |
+| Labels that became right, became wrong | 84, 56 | 56, 50 |
+
+| Condition of the rule | Result |
+| --- | --- |
+| Above the 0.645 system on both splits | Yes: +1.04 and +0.22 |
+| On one split by +0.5 or more, with the interval above zero | Yes, with prompts held out: +1.04, interval from +0.22 |
+| **The rule** | **Met** |
+
+- **The gain is clear on one split only.** With subject areas held out it is +0.22 and its
+  interval includes zero. The rule asks for a clear gain on one split and no loss on the
+  other.
+- **Alone, the second member is behind the first:** by 0.96 points with prompts held out
+  (interval −2.78 to +0.82) and by 2.00 with subject areas held out (−3.52 to −0.51).
+- **The two give the same top label on 72% and 71% of the passages.** Each is right alone
+  on about one passage in ten.
+
+**The candidate at each `u`, on all rows** (not out of fold; the folds' choices above
+decide):
+
+| Split | `u` = 0 | ¼ | ½ | ¾ | 1 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Prompts held out | 0.6635 | **0.6739** | 0.6720 | 0.6672 | 0.6531 |
+| Subject areas held out | 0.6687 | **0.6709** | 0.6624 | 0.6516 | 0.6457 |
+
+- **A quarter is the best share on both splits.** Half is still above the reference with
+  prompts held out and below it with subject areas held out.
+
+**By fold** (reference, then candidate):
+
+| Split | Fold 0 | Fold 1 | Fold 2 | Fold 3 | Fold 4 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Prompts held out | 0.6574, 0.6574 | 0.6481, 0.6667 | 0.7000, 0.7019 | 0.6359, 0.6656 | 0.6759, 0.6778 |
+| Subject areas held out | 0.6707, 0.6694 | 0.6768, 0.7020 | 0.6435, 0.6574 | 0.6678, 0.6644 | 0.6866, 0.6844 |
+
+- **With prompts held out no fold loses.** With subject areas held out two folds gain and
+  three lose 0.1 to 0.3 points.
+
+**Recall by class, prompts held out.** No class moves by more than 4 points:
+
+| Largest gains | Change | Largest losses | Change |
+| --- | ---: | --- | ---: |
+| GPT-5.6 Luna | +3.3 (0.593 to 0.627) | Gemini 3.7 Flash | −4.0 (0.520 to 0.480) |
+| Gemini 3.6 Flash | +3.3 (0.693 to 0.727) | GPT-5.6 Sol | −2.7 (0.527 to 0.500) |
+| Gemini 3.8 Flash | +3.3 (0.607 to 0.640) | | |
+
+- **The other 13 classes move by 0 to +2.7 points.** The two GLM classes, which the GLM
+  stage decides, move by +0.7 each.
+- **Gemini 3.7 Flash is where the second member is furthest behind the first:** 0.400
+  alone, against 0.533.
