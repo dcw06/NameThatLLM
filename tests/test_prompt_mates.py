@@ -1,0 +1,166 @@
+"""The head reads the difference between two passages of one prompt; its weight and its
+regularization are chosen by fold from the other folds, and at weight 0 nothing changes."""
+
+import numpy as np
+import pytest
+from test_glm_likelihood import official_frame
+
+from ntl import glm_likelihood as gl
+from ntl import prompt_mates as pm
+from ntl.constants import LABELS
+from ntl.pool_pretrain import targets_of
+
+STAGE = {"glm_weight": 1.0, "select": gl.SELECT, "cover": 0.5}
+UNIFORM = np.full(len(LABELS), 1 / len(LABELS))
+
+
+def setting(prompts=20, seed=0, width=40):
+    """Features in which the prompt is loud and the author is quiet: a passage on its own
+    says little about its author, and the difference of two passages of a prompt says it."""
+    official, rng = official_frame(prompts), np.random.default_rng(seed)
+    truth = targets_of(official)
+    prompt_index = official["prompt_id"].str[1:].astype(int).to_numpy()
+    authors = rng.normal(size=(len(LABELS), width))
+    topics = 20.0 * rng.normal(size=(prompts, width))
+    features = topics[prompt_index] + authors[truth] + 0.3 * rng.normal(size=(len(truth), width))
+    return official, truth, prompt_index % 5, features
+
+
+def test_true_mates_pair_the_passages_of_a_prompt_and_leave_an_odd_one_alone():
+    prompts = np.array(["a"] * 4 + ["b"] * 3 + ["c"] * 2)
+    mates = pm.true_mates(prompts, np.random.default_rng(0))
+    paired = np.flatnonzero(mates != pm.NO_MATE)
+    assert len(paired) == 8 and (mates[4:7] == pm.NO_MATE).sum() == 1
+    assert np.array_equal(mates[mates[paired]], paired) and (mates[paired] != paired).all()
+    assert (prompts[mates[paired]] == prompts[paired]).all()
+    assert np.array_equal(mates, pm.true_mates(prompts, np.random.default_rng(0)))
+    assert any(not np.array_equal(mates, pm.true_mates(prompts, np.random.default_rng(seed))) for seed in range(1, 6))
+
+
+def test_the_differences_are_every_ordered_pair_inside_a_prompt():
+    projected = np.arange(10.0).reshape(5, 2)
+    pairs, labels = pm.differences(projected, np.array([3, 4, 5, 6, 7]), np.array(["a", "a", "a", "b", "b"]))
+    assert pairs.shape == (3 * 2 + 2 * 1, 2) and sorted(labels) == [3, 3, 4, 4, 5, 5, 6, 7]
+    assert np.allclose(pairs.sum(axis=0), 0.0)                       # each pair is there in both orders
+    assert {tuple(row) for row in pairs[labels == 6]} == {(-2.0, -2.0)}  # passage 3 minus passage 4
+
+
+def test_a_projected_difference_is_the_difference_of_two_projected_passages():
+    _, _, _, features = setting()
+    prompts = np.repeat(np.arange(20), len(LABELS))
+    projection = pm.fit_projection(features, prompts, components=8)
+    assert projection.basis.shape == (features.shape[1], 8)
+    assert np.allclose(projection(features[3] - features[7]), projection(features[3]) - projection(features[7]))
+    # A feature that never varies inside a prompt is left as it is instead of divided by zero.
+    constant = np.hstack([features, np.repeat(np.arange(20.0), len(LABELS))[:, None]])
+    assert pm.fit_projection(constant, prompts, components=8).scale[-1] == 1.0
+
+
+def test_the_head_names_the_author_from_a_difference_where_a_passage_alone_does_not():
+    official, truth, folds, features = setting()
+    prompts = official["prompt_id"].to_numpy()
+    mates = [pm.true_mates(prompts, np.random.default_rng(1))]
+    scores = pm.heads_out_of_fold(features, truth, prompts, folds, mates, components=20, c_grid=(0.1,))[0.1][0]
+    assert np.allclose(np.exp(scores).sum(axis=1), 1.0)
+    assert (scores.argmax(axis=1) == truth).mean() > 0.9
+    # With a mate from another prompt the topics no longer cancel, and the head is lost.
+    wrong = np.roll(np.arange(len(truth)), len(LABELS))
+    lost = pm.heads_out_of_fold(features, truth, prompts, folds, [wrong], components=20, c_grid=(0.1,))[0.1][0]
+    assert (lost.argmax(axis=1) == truth).mean() < 0.5
+    # A passage without a mate gets a row of zeros.
+    alone = mates[0].copy()
+    alone[:5] = pm.NO_MATE
+    partly = pm.heads_out_of_fold(features, truth, prompts, folds, [alone], components=20, c_grid=(0.1,))[0.1][0]
+    assert (partly[:5] == 0).all() and np.array_equal(partly[5:], scores[5:])
+    with pytest.raises(ValueError, match="every class"):
+        pm.fit_head(np.zeros((4, 2)), np.array([0, 1, 2, 3]), 0.1)
+
+
+def test_the_head_enters_in_log_space_and_a_passage_without_a_mate_keeps_its_scores():
+    rng = np.random.default_rng(0)
+    system = rng.dirichlet(np.ones(len(LABELS)), size=6)
+    head_log = np.log(rng.dirichlet(np.ones(len(LABELS)), size=6))
+    head_log[4:] = 0.0
+    assert pm.with_head(system, head_log, 0.0) is system
+    mixed = pm.with_head(system, head_log, 0.5)
+    assert np.allclose(mixed.sum(axis=1), 1.0) and np.array_equal(mixed[4:], system[4:])
+    expected = system[:4] * np.exp(0.5 * head_log[:4])
+    assert np.allclose(mixed[:4], expected / expected.sum(axis=1, keepdims=True))
+
+
+def test_a_fold_takes_its_option_from_the_other_folds_and_ties_keep_the_earlier():
+    truth = np.tile(np.arange(len(LABELS)), 10)
+    folds = np.repeat(np.arange(5), 2 * len(LABELS))
+    wrong = (truth + 1) % len(LABELS)
+    half = np.stack([np.where(np.arange(len(truth)) % 2 == 0, truth, wrong)] * 3)
+    elsewhere = np.stack([np.where(folds == 0, wrong, truth)] * 3)
+    labels, chosen = pm.cross_fitted(truth, {(0.0, None): half, (0.5, 0.1): elsewhere}, folds)
+    assert chosen == [(0.5, 0.1)] * 5 and np.array_equal(labels, elsewhere)
+    only_there = np.stack([np.where(folds == 0, truth, wrong)] * 3)
+    labels, chosen = pm.cross_fitted(truth, {(0.0, None): half, (0.5, 0.1): only_there}, folds)
+    assert chosen[0] == (0.0, None) and np.array_equal(labels[:, folds == 0], half[:, folds == 0])
+    assert pm.cross_fitted(truth, {(0.0, None): half, (0.25, 0.1): half.copy()}, folds)[1] == [(0.0, None)] * 5
+    assert pm.OPTIONS[0] == (0.0, None) and len(pm.OPTIONS) == 1 + (len(pm.WEIGHTS) - 1) * len(pm.C_GRID)
+    assert list(pm.OPTIONS[1:3]) == [(0.25, pm.C_GRID[0]), (0.25, pm.C_GRID[1])]
+
+
+def test_the_candidate_gains_where_the_system_is_unsure_and_the_reference_is_the_system():
+    official, truth, folds, features = setting()
+    prompts, rng = official["prompt_id"].to_numpy(), np.random.default_rng(2)
+    # A system that is right on half of the passages, without conviction.
+    named = np.where(rng.random(len(truth)) < 0.5, truth, (truth + 1) % len(LABELS))
+    system = 0.3 * np.eye(len(LABELS))[named] + 0.7 * UNIFORM
+    silent = np.full((len(truth), len(LABELS)), -np.log(len(LABELS)))
+    mates = [pm.true_mates(prompts, rng) for _ in range(3)]
+    report = pm.compare(official, folds, system, silent, features, mates, components=20, samples=200, **STAGE)
+    reference = report["systems"]["reference"]["balanced_accuracy"]
+    assert reference == pytest.approx((named == truth).reshape(-1, len(LABELS)).mean(axis=0).mean())
+    assert report["candidate_by_option_all_rows"]["reference"] == reference
+    assert report["pairings"] == 3 and report["with_a_mate"] == 1.0 and len(report["option_by_fold"]) == 5
+    assert "reference" not in report["option_by_fold"]
+    change = report["comparisons"]["candidate_minus_reference"]
+    assert change["balanced_accuracy_delta"] > 0.3 and change["delta_95_interval"][0] > 0
+    assert change["balanced_accuracy_delta"] == pytest.approx(
+        report["systems"]["candidate"]["balanced_accuracy"] - reference)
+    assert max(report["head_alone_on_paired_rows"].values()) > 0.9
+    assert set(report["systems"]["candidate"]["recall"]) == set(LABELS)
+    nobody = [np.full(len(truth), pm.NO_MATE)]
+    with pytest.raises(ValueError, match="no passage has a mate"):
+        pm.compare(official, folds, system, silent, features, nobody, components=20, samples=200, **STAGE)
+    # With a mate for one prompt in twenty, the head can move the score by little.
+    one = mates[0].copy()
+    one[len(LABELS):] = pm.NO_MATE                      # only the first prompt's passages have a mate
+    report = pm.compare(official, folds, system, silent, features, [one], components=20, samples=200, **STAGE)
+    assert report["with_a_mate"] == pytest.approx(1 / 20)
+    assert abs(report["comparisons"]["candidate_minus_reference"]["balanced_accuracy_delta"]) < 0.05
+
+
+def ceiling(split, delta, low, high, **changes):
+    return {"kind": "ceiling", "split": split, "pair_recipe_sha256": "p", "features_sha256": "f", "pairings": 20,
+            "options": ["reference"], "option_by_fold": ["weight=0.5,c=0.01"] * 5,
+            "systems": {"reference": {"balanced_accuracy": 0.67}, "candidate": {"balanced_accuracy": 0.67 + delta}},
+            "comparisons": {"candidate_minus_reference": {"balanced_accuracy_delta": delta,
+                                                          "delta_95_interval": [low, high]}}, **changes}
+
+
+@pytest.mark.parametrize("prompts, topics, met", [
+    ((0.012, 0.002, 0.022), (0.003, -0.004, 0.010), True),    # clear on one split, above on the other
+    ((0.005, 0.001, 0.009), (0.001, -0.006, 0.008), True),    # exactly half a point counts
+    ((0.012, 0.002, 0.022), (-0.001, -0.008, 0.006), False),  # below the reference on one split
+    ((0.012, 0.002, 0.022), (0.0, -0.007, 0.007), False),     # level is not above
+    ((0.004, 0.001, 0.007), (0.003, 0.0005, 0.006), False),   # above on both, half a point on neither
+    ((0.012, 0.0, 0.025), (0.006, -0.001, 0.012), False),     # the interval must lie above zero
+])
+def test_the_rule_needs_every_split_above_and_one_of_them_clearly(prompts, topics, met):
+    decision = pm.decide([ceiling("prompts", *prompts), ceiling("topics8", *topics)])
+    assert decision["met"] is met and set(decision["by_split"]) == {"prompts", "topics8"}
+    assert decision["met"] == (decision["above_on_every_split"] and decision["clear_on_one_split"])
+
+
+def test_the_rule_is_applied_to_one_candidate_on_two_splits():
+    with pytest.raises(ValueError, match="two or more splits"):
+        pm.decide([ceiling("prompts", 0.01, 0.002, 0.02)])
+    with pytest.raises(ValueError, match="two or more splits"):
+        pm.decide([ceiling("prompts", 0.01, 0.002, 0.02), ceiling("prompts", 0.01, 0.002, 0.02)])
+    with pytest.raises(ValueError, match="differ in features_sha256"):
+        pm.decide([ceiling("prompts", 0.01, 0.002, 0.02), ceiling("topics8", 0.01, 0.002, 0.02, features_sha256="g")])
