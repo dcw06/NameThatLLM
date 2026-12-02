@@ -25,25 +25,34 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import balanced_accuracy_score, recall_score
 
-from . import ensemble, pool_submit
+from . import ensemble, mate_head, pool_submit
 from . import glm_likelihood as gl
 from .constants import LABELS
 from .data import fingerprint_frame, read_probabilities, read_train
+from .mate_head import (
+    COMPONENTS,
+    MARGIN,
+    NO_MATE,
+    Head,
+    differences,
+    fit_head,
+    fit_projection,
+    found_mates,
+    read_member_features,
+    true_mates,
+    with_head,
+)
 from .pool_pretrain import POOL_SHA256, _json, ids_sha256, sha256_file, targets_of
 from .selection import first_best
 
-COMPONENTS = 256
 C_GRID = (0.0001, 0.001, 0.01, 0.1)
 WEIGHTS = (0.0, 0.25, 0.5, 0.75, 1.0, 1.5)
 PAIRINGS = 20
 # The rule for going on: above the reference on every split, and on one by this much or more
 # with a 95% paired prompt-bootstrap interval above zero.
 MIN_GAIN = 0.005
-NO_MATE = -1
 # The reference: no head. Then by weight, then by C, so that ties keep the smaller of each.
 OPTIONS = ((0.0, None), *((weight, c) for weight in WEIGHTS[1:] for c in C_GRID))
 # Step 2. A scenario is the number of pairs among a prompt's 18 passages; the others are single.
@@ -55,116 +64,15 @@ ROUNDS = 10
 DISTRACTOR_PAIRS, DISTRACTOR_SINGLES = 2000, 1600
 NEAR = 0.3
 POOL_COLUMNS = ("id", "text", "model", "prompt_canon", "max_sim_train_prompt", "max_cos_train")
-# The pairing `margin`: a mate is kept when it is nearer than the second neighbour by this much.
-MARGIN = 0.02
+# Which mates found by text the candidate keeps: every one, or only one at `MARGIN`.
 PAIRINGS_BY_TEXT = ("nearest", "margin")
 # Scenarios B and C: the candidate may be below the reference by at most this much.
 TOLERANCE = 0.002
 # The same passages extracted again must give the cached features to within this.
 MAX_FEATURE_DIFFERENCE = 1e-3
-# Features far wider than there are training passages (the members' 65,536 values): their
-# principal directions come from the passages' Gram matrix, and they are projected in pieces.
-WIDE = 8
-PIECE_ABOVE, PIECE = 100_000_000, 256
 # Step 4: the members' head is built when it is above the frozen-feature head on every
 # split with a mate for every passage, and by this much on one.
 MIN_ADVANTAGE = 0.002
-
-
-@dataclass(frozen=True)
-class Projection:
-    """From features to the directions the head reads. A difference of two projected passages
-    is the projected difference: the centring of the fit cancels."""
-    scale: np.ndarray   # per feature
-    basis: np.ndarray   # features x components
-
-    def __call__(self, features: np.ndarray) -> np.ndarray:
-        if features.size <= PIECE_ABOVE:
-            return (features / self.scale) @ self.basis
-        return np.vstack([(features[start:start + PIECE] / self.scale) @ self.basis
-                          for start in range(0, len(features), PIECE)])
-
-
-def true_mates(prompts: np.ndarray, rng: np.random.Generator) -> np.ndarray:
-    """A mate for every passage: each prompt's passages in random pairs. A prompt with an odd
-    number of passages leaves one of them with `NO_MATE`."""
-    mates = np.full(len(prompts), NO_MATE)
-    for prompt in np.unique(prompts):
-        rows = rng.permutation(np.flatnonzero(prompts == prompt))
-        even = len(rows) - len(rows) % 2
-        mates[rows[0:even:2]], mates[rows[1:even:2]] = rows[1:even:2], rows[0:even:2]
-    return mates
-
-
-def fit_projection(features: np.ndarray, prompts: np.ndarray, components: int = COMPONENTS) -> Projection:
-    """Features centred on their prompt's mean and divided by their standard deviation, then
-    the first principal directions of the result."""
-    centred = np.asarray(features, dtype=np.float64).copy()
-    for prompt in np.unique(prompts):
-        rows = prompts == prompt
-        centred[rows] -= centred[rows].mean(axis=0)
-    scale = centred.std(axis=0)
-    scale[scale == 0] = 1.0
-    centred /= scale
-    if centred.shape[1] > WIDE * centred.shape[0]:
-        values, vectors = np.linalg.eigh(centred @ centred.T)
-        top = np.argsort(values)[::-1][:components]
-        return Projection(scale, centred.T @ (vectors[:, top] / np.sqrt(values[top])))
-    _, _, directions = np.linalg.svd(centred, full_matrices=False)
-    return Projection(scale, directions[:components].T)
-
-
-def differences(projected: np.ndarray, truth: np.ndarray, prompts: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Every ordered pair of two passages of one prompt: the first minus the second, and the
-    first one's label."""
-    first, second = [], []
-    for prompt in np.unique(prompts):
-        rows = np.flatnonzero(prompts == prompt)
-        left, right = np.meshgrid(rows, rows, indexing="ij")
-        keep = left != right
-        first.append(left[keep])
-        second.append(right[keep])
-    first, second = np.concatenate(first), np.concatenate(second)
-    return projected[first] - projected[second], truth[first]
-
-
-@dataclass(frozen=True)
-class Head:
-    spread: np.ndarray        # per component: the differences' standard deviation
-    coefficients: np.ndarray  # classes x components
-    intercept: np.ndarray
-
-    def log_probabilities(self, projected: np.ndarray, mates: np.ndarray) -> np.ndarray:
-        """Log-probabilities in `LABELS` order for the first `len(mates)` passages: those
-        that have a mate, and zeros for the others, which adds nothing to a system's scores.
-        A mate is a row of `projected`, which may hold more passages than are scored."""
-        scores, paired = np.zeros((len(mates), len(LABELS))), np.flatnonzero(mates != NO_MATE)
-        values = ((projected[paired] - projected[mates[paired]]) / self.spread) @ self.coefficients.T + self.intercept
-        values -= values.max(axis=1, keepdims=True)
-        scores[paired] = values - np.log(np.exp(values).sum(axis=1, keepdims=True))
-        return scores
-
-
-def fit_head(pairs: np.ndarray, labels: np.ndarray, c: float) -> Head:
-    """A logistic regression over the 18 models on differences scaled to unit variance."""
-    if set(labels) != set(range(len(LABELS))):
-        raise ValueError("The training differences do not hold every class")
-    spread = pairs.std(axis=0)
-    spread[spread == 0] = 1.0
-    model = LogisticRegression(C=c, max_iter=5000).fit(pairs / spread, labels)  # classes_ is 0..17 in order
-    return Head(spread, model.coef_, model.intercept_)
-
-
-def with_head(system: np.ndarray, head_log: np.ndarray, weight: float) -> np.ndarray:
-    """The system's probabilities with `weight` times the head's log-probabilities added in
-    log space. A passage whose head row is zero keeps its probabilities."""
-    if weight == 0:
-        return system
-    scores = np.log(np.maximum(system, gl.FLOOR)) + weight * head_log
-    scores -= scores.max(axis=1, keepdims=True)
-    mixed = np.exp(scores)
-    mixed /= mixed.sum(axis=1, keepdims=True)
-    return np.where((head_log == 0).all(axis=1, keepdims=True), system, mixed)
 
 
 def staged_labels(system: np.ndarray, member_log: np.ndarray, folds: np.ndarray, *, glm_weight: float,
@@ -337,19 +245,6 @@ def deal(prompts: np.ndarray, pairs: int, rng: np.random.Generator) -> tuple[np.
     return sets, mates
 
 
-def found_mates(texts: list[str]) -> tuple[np.ndarray, np.ndarray]:
-    """A mate for each text from the texts alone: its nearest neighbour by TF-IDF cosine
-    similarity (words and word pairs, fit on these texts) when each is the other's nearest,
-    else `NO_MATE`. Also returns how much nearer the nearest neighbour is than the second."""
-    matrix = TfidfVectorizer(ngram_range=(1, 2), sublinear_tf=True).fit_transform(texts)
-    similarity = (matrix @ matrix.T).toarray()
-    np.fill_diagonal(similarity, -1.0)
-    nearest = similarity.argmax(axis=1)
-    top = np.partition(similarity, -2, axis=1)[:, -2:]
-    mutual = nearest[nearest] == np.arange(len(texts))
-    return np.where(mutual, nearest, NO_MATE), top[:, 1] - top[:, 0]
-
-
 def simulate(official: pd.DataFrame, distractors: pd.DataFrame, pairs: int, *, rounds: int = ROUNDS,
              size: int = SET_SIZE, seed: int = 2026) -> dict[str, np.ndarray]:
     """Simulated test sets of `size` passages. In a round every official passage is in one
@@ -489,9 +384,10 @@ def decide_found(reports: list[dict]) -> dict:
     gain = all(entry["above"] for entry in first) and any(entry["clear"] for entry in first)
     harmless = all(entry["within_tolerance"] for scenario in SCENARIOS if scenario != "A"
                    for entry in by_scenario[scenario].values())
-    return {"kind": reports[0]["kind"], "min_gain": MIN_GAIN, "tolerance": TOLERANCE, "by_scenario": by_scenario,
-            "gain_when_every_passage_has_a_mate": gain, "within_tolerance_when_most_are_single": harmless,
-            "met": gain and harmless}
+    return {"kind": reports[0]["kind"], "pairing": reports[0]["pairing"], "sets_seed": reports[0]["sets_seed"],
+            "features_sha256": reports[0]["features_sha256"], "min_gain": MIN_GAIN, "tolerance": TOLERANCE,
+            "by_scenario": by_scenario, "gain_when_every_passage_has_a_mate": gain,
+            "within_tolerance_when_most_are_single": harmless, "met": gain and harmless}
 
 
 def read_extra_features(paths: list[Path], ids: list[str], official_features: Path) -> np.ndarray:
@@ -527,30 +423,6 @@ def extracted_again(path: Path, official: pd.DataFrame, features: np.ndarray) ->
     return {"rows": len(rows), "max_difference_in_standard_deviations": difference}
 
 
-def read_member_features(paths: list[Path], official: pd.DataFrame, distractor_ids: list[str] | None = None,
-                         ) -> tuple[np.ndarray, np.ndarray | None]:
-    """The members' features side by side (float32): the official passages in their order
-    and, when their ids are given, the distractors. Each archive of `ntl.mate_features` holds
-    the official passages first and then the distractors."""
-    ids = official["id"].astype(str).tolist() + list(distractor_ids or [])
-    stacked, width = None, None
-    for index, path in enumerate(paths):
-        archive = np.load(path, allow_pickle=False)
-        held = [str(value) for value in archive["ids"]]
-        if held[:len(ids)] != ids or (distractor_ids is not None and len(held) != len(ids)):
-            raise ValueError(f"{path} does not hold the official passages and then the distractors, in their order")
-        part = archive["features"]
-        if stacked is None:
-            width = part.shape[1]
-            stacked = np.empty((len(ids), width * len(paths)), dtype=np.float32)
-        if part.shape[1] != width:
-            raise ValueError("The members' features differ in width")
-        stacked[:, index * width:(index + 1) * width] = part[:len(ids)]
-    if stacked is None or not np.isfinite(stacked).all():
-        raise ValueError("The members' features are missing or not finite")
-    return stacked[:len(official)], (None if distractor_ids is None else stacked[len(official):])
-
-
 def members_reproduce(paths: list[Path], recorded: list[Path], official: pd.DataFrame) -> list[dict]:
     """Each member's probabilities for the official passages against the ones its own
     training run recorded at that checkpoint, by the check of the submission notebook."""
@@ -584,9 +456,46 @@ def decide_head(members: list[dict], frozen: list[dict]) -> dict:
     advantage = {report["split"]: report["systems"]["candidate"]["balanced_accuracy"] - scored[report["split"]]
                  for report in members if report["scenario"] == "A"}
     ahead = all(value > 0 for value in advantage.values()) and any(value >= MIN_ADVANTAGE for value in advantage.values())
-    return {"kind": "head", "min_advantage": MIN_ADVANTAGE, "members_meet_the_rule": rule["met"],
+    return {"kind": "head", "pairing": members[0]["pairing"], "sets_seed": members[0]["sets_seed"],
+            "features_sha256": {"members": members[0]["features_sha256"], "frozen": frozen[0]["features_sha256"]},
+            "min_advantage": MIN_ADVANTAGE, "members_meet_the_rule": rule["met"],
             "members_minus_frozen_with_a_mate_for_every_passage": advantage, "members_ahead": ahead,
             "build": "members" if rule["met"] and ahead else "frozen", "members": rule["by_scenario"]}
+
+
+def freeze_head(official: pd.DataFrame, features: np.ndarray, source: str, ceiling: dict, decision: dict,
+                pair_recipe: dict, validation: dict) -> dict:
+    """The head as a submission runs it. Its weight and `C` are the setting that is best on
+    all rows of the ceiling with prompts held out; ties keep the smaller weight, then the
+    smaller `C`. `decision` must qualify this head: the rule of step 2 met with mates kept at
+    the margin for the frozen features, or the rule of step 4 for the members' features."""
+    if source == "frozen":
+        qualified = (decision.get("kind") == "found" and decision["met"] and decision["pairing"] == "margin"
+                     and decision["features_sha256"] == ceiling["features_sha256"])
+    else:
+        qualified = (decision.get("kind") == "head" and decision["build"] == "members"
+                     and decision["features_sha256"]["members"] == ceiling["features_sha256"])
+    if not qualified:
+        raise ValueError("The decision does not qualify this head on these features for a submission")
+    if (ceiling["kind"], ceiling["split"]) != ("ceiling", "prompts"):
+        raise ValueError("The setting is chosen on the ceiling with prompts held out")
+    by_option = ceiling["candidate_by_option_all_rows"]
+    weight, c = first_best(OPTIONS[1:], lambda option: by_option[name_of(option)])
+    recipe = {"schema_version": 1, "kind": mate_head.RECIPE_KIND, "labels": list(LABELS), "source": source,
+              "weight": weight, "c": c, "components": ceiling["components"], "pairing": "margin", "margin": MARGIN,
+              "balanced_accuracy_by_option": by_option, "train_fingerprint": fingerprint_frame(official),
+              "pair_recipe_sha256": ceiling["pair_recipe_sha256"],
+              "mix_recipe_sha256": pair_recipe["mix_recipe_sha256"],
+              "glm_recipe_sha256": pair_recipe["glm_recipe_sha256"], "features_sha256": ceiling["features_sha256"]}
+    projection, head = mate_head.fit(official, features, recipe)
+    heldout = ceiling["head_alone_on_paired_rows"][str(c)]
+    recipe["check"] = {"kind": "fitted-pairs", "heldout_balanced_accuracy": heldout, "margin": mate_head.FITTED_MARGIN,
+                       "min_balanced_accuracy": heldout + mate_head.FITTED_MARGIN,
+                       "fitted_balanced_accuracy": mate_head.fitted_accuracy(official, features, projection, head)}
+    if recipe["check"]["fitted_balanced_accuracy"] < recipe["check"]["min_balanced_accuracy"]:
+        raise ValueError("The head does not know the passages it was fit on; the check would stop every run")
+    recipe["validation"] = validation
+    return recipe
 
 
 def read_features(path: Path, official: pd.DataFrame) -> np.ndarray:
@@ -765,6 +674,29 @@ def _decide_found(args: argparse.Namespace) -> int:
     return 0
 
 
+def _freeze_head(args: argparse.Namespace) -> int:
+    if args.output.exists():
+        raise ValueError("Use a new output path; a frozen recipe must not be overwritten")
+    official = read_train(args.train)
+    ceiling, decision = json.loads(args.ceiling.read_text()), json.loads(args.decision.read_text())
+    if features_sha256(args) != ceiling["features_sha256"] or sha256_file(args.pair_recipe) != ceiling["pair_recipe_sha256"]:
+        raise ValueError("The ceiling is for other features or another system")
+    validation = {"ceiling_sha256": sha256_file(args.ceiling), "decision_sha256": sha256_file(args.decision),
+                  "decision": {key: decision[key] for key in decision if key not in ("reports", "by_scenario", "members")},
+                  "by_scenario": decision.get("by_scenario", decision.get("members"))}
+    if args.features is not None:
+        source, features = "frozen", read_features(args.features, official)
+    else:
+        source = "members"
+        validation["members_reproduce"] = members_reproduce(args.member_features, args.member_recorded, official)
+        features, _ = read_member_features(args.member_features, official)
+    recipe = freeze_head(official, features, source, ceiling, decision, json.loads(args.pair_recipe.read_text()),
+                         validation)
+    _json(args.output, recipe)
+    print(json.dumps({key: recipe[key] for key in ("source", "weight", "c", "components", "margin", "check")}, indent=2))
+    return 0
+
+
 def _decide_head(args: argparse.Namespace) -> int:
     decision = decide_head([json.loads(path.read_text()) for path in args.members],
                            [json.loads(path.read_text()) for path in args.frozen])
@@ -847,6 +779,17 @@ def main(argv: list[str] | None = None) -> int:
     build.add_argument("--reports", type=Path, nargs="+", required=True, help="found-SCENARIO-SPLIT.json of `found`")
     build.add_argument("--output", type=Path, required=True)
     build.set_defaults(run=_decide_found)
+    frozen = commands.add_parser("freeze-head", help="the head's recipe for a submission")
+    frozen.add_argument("--train", type=Path, required=True)
+    frozen.add_argument("--ceiling", type=Path, required=True, help="ceiling-prompts.json for these features")
+    frozen.add_argument("--decision", type=Path, required=True,
+                        help="found-decision.json (frozen features, margin) or head-decision.json (members)")
+    frozen.add_argument("--pair-recipe", type=Path, required=True, help="the submitted share of the second member")
+    frozen.add_argument("--features", type=Path, help="the frozen features of the official passages (.npz)")
+    frozen.add_argument("--member-features", type=Path, nargs="+", help="instead: the members' archives")
+    frozen.add_argument("--member-recorded", type=Path, nargs="+", default=[])
+    frozen.add_argument("--output", type=Path, required=True)
+    frozen.set_defaults(run=_freeze_head)
     which = commands.add_parser("decide-head", help="step 4: which head is built")
     which.add_argument("--members", type=Path, nargs="+", required=True,
                        help="found-SCENARIO-SPLIT.json of the head on the members' features")

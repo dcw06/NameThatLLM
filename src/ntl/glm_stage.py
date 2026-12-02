@@ -265,6 +265,8 @@ def main(argv: list[str] | None = None) -> int:
     stage.add_argument("--incumbent", type=Path, required=True, help="the incumbent's class probabilities")
     stage.add_argument("--adapters", type=Path, required=True, help="the adapters' class probabilities")
     stage.add_argument("--mix-recipe", type=Path, required=True)
+    stage.add_argument("--head", type=Path,
+                       help="scores of ntl.mate_head for this test file: added to the mix before the stage")
     stage.add_argument("--recipe", type=Path, required=True)
     stage.add_argument("--pipeline", type=Path, required=True, help="run_pipeline.py of the public payload")
     stage.add_argument("--bin", type=Path, required=True, help="directory of the ntl-segrun binary")
@@ -304,6 +306,14 @@ def main(argv: list[str] | None = None) -> int:
     ids = test["id"].tolist()
     weight = mix_recipe["weight"]
     system = (1 - weight) * read_probabilities(args.incumbent, ids) + weight * read_probabilities(args.adapters, ids)
+    head = None
+    if args.head is not None:
+        from . import mate_head
+
+        mixed = system
+        system = mate_head.with_head(mixed, mate_head.read_scores(args.head, ids), 1.0)
+        head = {"with_a_mate": int((system != mixed).any(axis=1).sum()),
+                "labels_changed": int((system.argmax(axis=1) != mixed.argmax(axis=1)).sum())}
     order = priority(system, recipe)
     result = run_models(test["text"].tolist(), order, recipe, pipeline=args.pipeline, binary=args.bin,
                         segments={model: getattr(args, f"{model}_segments") for model in gl.MODELS},
@@ -318,6 +328,8 @@ def main(argv: list[str] | None = None) -> int:
         result["reproduction"] = reproduce(recipe, rows, flash, glm53, sources["source_id"].tolist(),
                                            read_train(args.train)["id"].to_numpy())
     _, profile = blend(test, system, recipe, rows, flash, glm53, args.submission)
+    if head is not None:
+        result["head"] = head
     result.update(profile=profile, mass_of_last_scored=float(system[rows[-1]][[LABELS.index(name) for name in
                                                                               recipe["select"]]].sum()) if len(rows) else None)
     _json(args.output_dir / "stage.json", result)

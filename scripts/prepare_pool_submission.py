@@ -10,6 +10,7 @@ import hashlib
 import json
 import re
 import runpy
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -219,6 +220,46 @@ def glm_stage(test, directory, submission):
     subprocess.run([RUNTIME_PYTHON, "-m", "ntl.glm_stage", *arguments], check=True, env=GLM_ENV)
 '''
 
+# The prompt-mate head (docs/prompt-mates.md). Its scores for a test file are computed before
+# the GLM stage, which adds them to the mix. In a rehearsal directory the head's checks run,
+# and they stop the notebook.
+GLM_RUN = '''\
+    subprocess.run([RUNTIME_PYTHON, "-m", "ntl.glm_stage", *arguments], check=True, env=GLM_ENV)
+'''
+HEAD_FROZEN = '''\
+    head_features = ["--train-features", str(Path(FIT_DIR) / "train-features.npz"),
+                     "--test-features", str(Path("/kaggle/temp") / (directory.name + "-qwen-features.npz"))]
+'''
+HEAD_MEMBERS = '''\
+    # What each member's classification layer reads at the end of stage 1, for the official
+    # passages and then this test file.
+    mates = Path(f"/kaggle/temp/mates-{name}")
+    mates.mkdir(parents=True, exist_ok=True)
+    head_features = ["--member-features"]
+    for index, (model, checkpoint, record) in enumerate(((MODEL_DIR, START_DIR, START),
+                                                         (SECOND_MODEL_DIR, SECOND_START_DIR, PAIR_RECIPE["start"]))):
+        (mates / f"record-{index}.json").write_text(json.dumps(record))
+        run_runtime("ntl.mate_features", ["--input", TRAIN, test, "--model-path", model, "--checkpoint", checkpoint,
+                                          "--record", str(mates / f"record-{index}.json"),
+                                          "--output", str(mates / f"member-{index}.npz"), "--device", "cuda:0"])
+        head_features.append(str(mates / f"member-{index}.npz"))
+'''
+HEAD_CALL = '''\
+    head_arguments = ["--train", TRAIN, "--test", test, "--recipe", HEAD_RECIPE_PATH, *head_features,
+                      "--output", str(directory / "head.npz"), "--report", f"/kaggle/working/head-{name}.json"]
+    if sources.is_file():
+        head_arguments += ["--sources", str(sources)]
+    run_runtime("ntl.mate_head", head_arguments)
+    arguments += ["--head", str(directory / "head.npz")]
+'''
+# The frozen-feature head reads the test's features, which the incumbent's scoring computes.
+INCUMBENT_SCORES = '''\
+                                   "--probabilities", str(directory / "incumbent_probabilities.parquet"),
+'''
+INCUMBENT_FEATURES = '''\
+                                   "--qwen-features", str(Path("/kaggle/temp") / (directory.name + "-qwen-features.npz")),
+'''
+
 # Where the mix ends in score_and_mix: with a GLM recipe the stage follows it.
 MIX_END = '''\
                                     "--recipe", MIX_RECIPE_PATH, "--output", submission])
@@ -340,6 +381,19 @@ print(json.dumps(REHEARSAL, indent=2))
 '''
 
 
+def _packed_bootstrap(exporter: dict, sources: dict[str, str]) -> str:
+    """The shared bootstrap cell with the embedded source compressed. With the prompt-mate
+    head's modules the plain cell takes the notebook past the largest size Kaggle is known to
+    have accepted. The cell still checks the hash of the source it unpacks."""
+    payload = json.dumps(sources, ensure_ascii=True, sort_keys=True)
+    plain, line = exporter["bootstrap"](sources), f"SOURCE_JSON = {payload!r}\n"
+    if plain.count(line) != 1:
+        raise ValueError("Shared bootstrap cell changed; review how the source is embedded")
+    packed = base64.b64encode(zlib.compress(payload.encode(), 9)).decode()
+    return plain.replace(line, "import base64\nimport zlib\n"
+                         f"SOURCE_JSON = zlib.decompress(base64.b64decode({packed!r})).decode()\n")
+
+
 def _embedded(name: str, text: str) -> str:
     """Cell source that writes one frozen recipe to disk after checking its hash."""
     lower = name.lower()
@@ -355,7 +409,7 @@ def build(username: str, output_dir: str | Path, current_recipe: str | Path, spe
           slug: str = SUBMISSION_SLUG, title: str = "Name That LLM pool mix submission",
           start_recipe: str | Path | None = None, glm_recipe: str | Path | None = None,
           glm_payload: str | Path | None = None, glm_costs: str | Path | None = None,
-          pair_recipe: str | Path | None = None) -> dict:
+          pair_recipe: str | Path | None = None, head_recipe: str | Path | None = None) -> dict:
     """GPU notebook with Internet off: refit the incumbent, score with the pinned adapters, mix.
 
     A mix recipe for a stage-2 fit also needs the frozen stage-1 recipe of the checkpoint that
@@ -363,7 +417,9 @@ def build(username: str, output_dir: str | Path, current_recipe: str | Path, spe
     that stage after the mix; it needs the public payload and the measured costs of the two
     models (fixed seconds and seconds per passage). A pair recipe (ntl.pair_submit) splits the
     adapters' share with a second member on another backbone; it is frozen for one stage-2
-    mix recipe and one GLM likelihood recipe, and both must be given.
+    mix recipe and one GLM likelihood recipe, and both must be given. A head recipe
+    (ntl.prompt_mates freeze-head) adds the head on pairs of test passages of one prompt before
+    the GLM stage; it is frozen for one pair recipe.
     """
     exporter = runpy.run_path(str(ROOT / "scripts" / "build_kaggle_notebooks.py"))
     helper = runpy.run_path(str(ROOT / "scripts" / "prepare_blend_submission.py"))
@@ -458,13 +514,29 @@ def build(username: str, output_dir: str | Path, current_recipe: str | Path, spe
         pair_kernels = [helper["_pinned"](member_spec["kernel"], "Second backbone kernel"),
                         helper["_pinned"](member["kernel"], "Second adapter kernel"),
                         helper["_pinned"](member_start["kernel"], "Second pretraining kernel")]
+    head = None
+    if head_recipe is not None:
+        if pair is None:
+            raise ValueError("A head recipe is frozen for a pair recipe, which must be given")
+        texts["head"] = Path(head_recipe).read_text(encoding="utf-8")
+        head = json.loads(texts["head"])
+        if (head.get("kind") != "prompt-mate-head-recipe" or head.get("source") not in ("frozen", "members")
+                or not head.get("weight", 0) > 0 or (head.get("check") or {}).get("kind") != "fitted-pairs"):
+            raise ValueError("Expected a frozen prompt-mate head recipe with its fitted-pairs check")
+        if any(head[f"{name}_recipe_sha256"] != hashlib.sha256(texts[name].encode()).hexdigest()
+               for name in ("pair", "mix", "glm")):
+            raise ValueError("The head recipe was frozen for another system")
+        if head["source"] == "members" and [entry["checkpoint"]["model_sha256"] for entry in head["validation"][
+                "members_reproduce"]] != [start["checkpoint"]["model_sha256"], member_start["model_sha256"]]:
+            raise ValueError("The head reads other checkpoints than the two members' stage-1 ones")
     sources = exporter["package_sources"]()
     if "ntl/pool_submit.py" not in sources:
         raise ValueError("The pool submission module must exist before export")
     # Kaggle rejects a notebook that embeds the whole package: keep what these commands import.
     needed = {}
     for module in ("ensemble", "claude_glm", "pool_submit") + (("glm_stage",) if glm else ()) + (
-            ("pair_submit",) if pair else ()):
+            ("pair_submit",) if pair else ()) + (("mate_head",) if head else ()) + (
+            ("mate_features",) if head and head["source"] == "members" else ()):
         needed.update(pool_helper["needed_sources"](sources, module))
     dependencies = exporter["dependency_cell"](neural=True)
     original = 'RUNTIME_DIR = Path("/kaggle/working/ntl_env")'
@@ -519,6 +591,23 @@ def build(username: str, output_dir: str | Path, current_recipe: str | Path, spe
         `{pair_kernels[1]}`, pinned by hash). The adapters' probabilities are
         `(1 - u) * first + u * second` with `u = {pair["u"]}` frozen beforehand.
         `second-fitted.json` and `second-reproduction.json` record its two checks.'''
+    glm_setup = GLM_SETUP
+    if head:
+        if glm_setup.count(GLM_RUN) != 1 or fit_and_predict.count(INCUMBENT_SCORES) != 1:
+            raise ValueError("The scoring or GLM cell changed; review where the prompt-mate head enters")
+        members = head["source"] == "members"
+        glm_setup = glm_setup.replace(GLM_RUN, (HEAD_MEMBERS if members else HEAD_FROZEN) + HEAD_CALL + GLM_RUN)
+        if not members:
+            fit_and_predict = fit_and_predict.replace(INCUMBENT_SCORES, INCUMBENT_SCORES + INCUMBENT_FEATURES)
+        reads = ("what each member's classification layer reads at the end of its stage 1" if members
+                 else "the frozen Qwen3-8B-Base features")
+        closing += f'''
+        Before the GLM stage, a head reads a test passage against another test passage of
+        the same prompt: its nearest text, when each is the other's nearest and it is nearer
+        than the second by {head["margin"]}. The head is a logistic regression on the difference
+        of {reads}, fit here on every official passage, added at weight {head["weight"]}. A
+        passage without such a mate is left as it is. `head-test.json` records how many
+        passages had one, and `head-rehearsal.json` the head's two checks.'''
     cell = exporter["cell"]
     cells = [
         cell("markdown", f'''\
@@ -537,7 +626,8 @@ def build(username: str, output_dir: str | Path, current_recipe: str | Path, spe
         `v = {mix["weight"]}` frozen beforehand on every official passage.
         '''),
         cell("code", ("import time\nNOTEBOOK_STARTED = time.time()\n" if glm else "")
-             + exporter["bootstrap"](dict(sorted(needed.items())))),
+             + (_packed_bootstrap(exporter, dict(sorted(needed.items()))) if head
+                else exporter["bootstrap"](dict(sorted(needed.items()))))),
         cell("code", dependencies),
         cell("code", exporter["DATA_DISCOVERY"]),
         cell("code", exporter["MODEL_DISCOVERY"]),
@@ -548,12 +638,13 @@ def build(username: str, output_dir: str | Path, current_recipe: str | Path, spe
              + (_embedded("START_RECIPE", texts["start"]) if adapted else "")
              + (_embedded("GLM_RECIPE", texts["glm"]) if glm else "")
              + (_embedded("PAIR_RECIPE", texts["pair"]) if pair else "")
+             + (_embedded("HEAD_RECIPE", texts["head"]) if head else "")
              + "print('Blend weight:', json.loads(RECIPE_JSON)['weight'],\n"
                "      '| specialist weight:', json.loads(SPECIALIST_RECIPE_JSON)['weight'],\n"
                "      '| mix weight:', json.loads(MIX_RECIPE_JSON)['weight'])\n"),
         cell("code", ADAPTED_DISCOVERY if adapted else CHECKPOINT_DISCOVERY),
         *([cell("code", PAIR_DISCOVERY)] if pair else []),
-        *([cell("code", "".join(f"{name} = {value!r}\n" for name, value in glm_settings.items()) + GLM_SETUP)]
+        *([cell("code", "".join(f"{name} = {value!r}\n" for name, value in glm_settings.items()) + glm_setup)]
           if glm else []),
         cell("code", helper["GPU_PROBE"]),
         cell("code", fit_and_predict),
@@ -594,6 +685,9 @@ def build(username: str, output_dir: str | Path, current_recipe: str | Path, spe
             "u": pair["u"], "backbone": member_spec["repo_id"], "check": pair["check"],
             "checkpoint": {key: member[key] for key in ("kernel", "name", "stage", "model_sha256")},
             "start": {key: member_start[key] for key in ("kernel", "name", "step", "total_steps", "model_sha256")}}
+    if head:
+        extra["head_recipe_sha256"] = hashlib.sha256(texts["head"].encode()).hexdigest()
+        extra["head"] = {key: head[key] for key in ("source", "weight", "c", "components", "margin", "check")}
     return helper["_write"](Path(output_dir).expanduser().absolute(), cells, metadata, exporter, {
         "current_recipe_sha256": hashlib.sha256(texts["current"].encode()).hexdigest(),
         "specialist_recipe_sha256": hashlib.sha256(texts["specialist"].encode()).hexdigest(),
@@ -618,6 +712,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="with --glm-recipe: JSON of fixed and per_passage seconds for flash and glm53")
     parser.add_argument("--pair-recipe", type=Path,
                         help="with --start-recipe and --glm-recipe: split the adapters' share with a second member")
+    parser.add_argument("--head-recipe", type=Path,
+                        help="with --pair-recipe: add the head on pairs of test passages of one prompt")
     parser.add_argument("--slug", default=SUBMISSION_SLUG)
     parser.add_argument("--title", default="Name That LLM pool mix submission")
     args = parser.parse_args(argv)
@@ -625,7 +721,8 @@ def main(argv: list[str] | None = None) -> int:
         result = build(args.username, args.output_dir, args.current_recipe, args.specialist_recipe,
                        args.mix_recipe, styledistance_kernel=args.styledistance_kernel, slug=args.slug,
                        title=args.title, start_recipe=args.start_recipe, glm_recipe=args.glm_recipe,
-                       glm_payload=args.glm_payload, glm_costs=args.glm_costs, pair_recipe=args.pair_recipe)
+                       glm_payload=args.glm_payload, glm_costs=args.glm_costs, pair_recipe=args.pair_recipe,
+                       head_recipe=args.head_recipe)
     except (ValueError, OSError, KeyError) as exc:
         parser.error(str(exc))
     print(json.dumps(result, indent=2))

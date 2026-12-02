@@ -355,9 +355,10 @@ def _device(device: str) -> str:
 
 def predict_final(specialist_dir: str | Path, blend_dir: str | Path, test: pd.DataFrame, qwen_path: str | Path,
                   styledistance_path: str | Path, output: str | Path, device: str = "auto",
-                  probabilities: str | Path | None = None) -> pd.DataFrame:
+                  probabilities: str | Path | None = None, qwen_features: str | Path | None = None) -> pd.DataFrame:
     """Score every current test row: the current blend's probabilities, redistributed on the
-    Claude and GLM classes by the specialist. `probabilities` also saves the final scores."""
+    Claude and GLM classes by the specialist. `probabilities` also saves the final scores, and
+    `qwen_features` the frozen Qwen features of the test rows (`ids`, `embeddings`)."""
     specialist = joblib.load(Path(specialist_dir) / "specialist.joblib")  # trusted output of `fit` in this run
     recipe = _checked_recipe(specialist["recipe"])
     blend = joblib.load(Path(blend_dir) / "blend.joblib")
@@ -367,6 +368,8 @@ def predict_final(specialist_dir: str | Path, blend_dir: str | Path, test: pd.Da
     started = time.perf_counter()
     qwen_config = neural.FrozenConfig(**{**asdict(qwen_config), "device": device})
     qwen, qwen_profile = neural.extract_features(test["text"].tolist(), qwen_path, qwen_config)
+    if qwen_features is not None:
+        np.savez(qwen_features, ids=test["id"].to_numpy().astype(str), embeddings=qwen)
     styledistance, styledistance_profile = extract_embeddings(test["text"].tolist(), styledistance_path,
                                                               "styledistance", device=_device(device))
     with threadpool_limits(limits=2):
@@ -458,10 +461,12 @@ def main(argv: list[str] | None = None) -> int:
     predict.add_argument("--output", type=Path, required=True)
     predict.add_argument("--device", default="auto")
     predict.add_argument("--probabilities", type=Path, help="Also save the final class probabilities here")
+    predict.add_argument("--qwen-features", type=Path, help="Also save the test rows' frozen Qwen features here")
     args = parser.parse_args(argv)
     if args.command == "predict":
         predict_final(args.specialist_dir, args.blend_dir, read_test(args.test), args.model_path,
-                      args.styledistance_path, args.output, args.device, probabilities=args.probabilities)
+                      args.styledistance_path, args.output, args.device, probabilities=args.probabilities,
+                      qwen_features=args.qwen_features)
         return 0
     train = read_train(args.train)
     if args.command == "fit":

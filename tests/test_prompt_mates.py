@@ -9,6 +9,7 @@ import pytest
 from test_glm_likelihood import official_frame
 
 from ntl import glm_likelihood as gl
+from ntl import mate_head
 from ntl import prompt_mates as pm
 from ntl.constants import LABELS
 from ntl.data import write_probabilities
@@ -367,9 +368,9 @@ def test_wide_features_are_projected_as_narrow_ones_are(monkeypatch):
     mates = [pm.true_mates(prompts, np.random.default_rng(1))]
     narrow = pm.heads_out_of_fold(features, truth, prompts, folds, mates, components=20, c_grid=(0.1,))[0.1][0]
     # The same features through the Gram matrix of the passages, and projected in pieces.
-    monkeypatch.setattr(pm, "WIDE", 0)
-    monkeypatch.setattr(pm, "PIECE_ABOVE", 0)
-    monkeypatch.setattr(pm, "PIECE", 7)
+    monkeypatch.setattr(mate_head, "WIDE", 0)
+    monkeypatch.setattr(mate_head, "PIECE_ABOVE", 0)
+    monkeypatch.setattr(mate_head, "PIECE", 7)
     wide = pm.heads_out_of_fold(features.astype(np.float32), truth, prompts, folds, mates, components=20,
                                 c_grid=(0.1,))[0.1][0]
     assert np.abs(wide - narrow).max() < 1e-2 and (wide.argmax(axis=1) == narrow.argmax(axis=1)).mean() > 0.99
@@ -453,3 +454,49 @@ def test_the_two_heads_are_compared_on_the_same_sets():
         pm.decide_head(frozen, frozen)                              # one head twice
     with pytest.raises(ValueError, match="every scenario"):
         pm.decide_head(members, frozen[:-1])
+
+
+# The recipe of the head that a submission runs.
+
+def ceiling_report(**changes):
+    by_option = {pm.name_of(option): 0.67 for option in pm.OPTIONS}
+    by_option.update({"weight=0.5,c=0.01": 0.69, "weight=0.5,c=0.1": 0.69, "weight=1.0,c=0.001": 0.68})
+    return {"kind": "ceiling", "split": "prompts", "features_sha256": "f", "pair_recipe_sha256": "p", "components": 20,
+            "candidate_by_option_all_rows": by_option,
+            "head_alone_on_paired_rows": {str(c): 0.5 for c in pm.C_GRID}, **changes}
+
+
+def test_the_frozen_head_takes_the_best_setting_of_the_ceiling_and_must_know_its_passages():
+    official, _, _, features = setting()
+    pair = {"mix_recipe_sha256": "m", "glm_recipe_sha256": "g"}
+    qualified = {"kind": "found", "met": True, "pairing": "margin", "features_sha256": "f"}
+    recipe = pm.freeze_head(official, features, "frozen", ceiling_report(), qualified, pair, {"note": "kept"})
+    assert (recipe["weight"], recipe["c"]) == (0.5, 0.01)            # the best; a tie keeps the smaller C
+    assert recipe["kind"] == mate_head.RECIPE_KIND and recipe["source"] == "frozen" and recipe["margin"] == pm.MARGIN
+    assert recipe["components"] == 20 and recipe["pairing"] == "margin" and recipe["validation"] == {"note": "kept"}
+    assert (recipe["pair_recipe_sha256"], recipe["mix_recipe_sha256"], recipe["glm_recipe_sha256"]) == ("p", "m", "g")
+    check = recipe["check"]
+    assert check["min_balanced_accuracy"] == pytest.approx(0.6) and check["fitted_balanced_accuracy"] > 0.9
+    assert mate_head.checked(json.loads(json.dumps(recipe)))["train_fingerprint"] == recipe["train_fingerprint"]
+    # The head a submission fits from the recipe is the one whose fitted accuracy was recorded.
+    projection, head = mate_head.fit(official, features, recipe)
+    assert mate_head.fitted_accuracy(official, features, projection, head) == check["fitted_balanced_accuracy"]
+    for decision, message in (
+            (dict(qualified, met=False), "does not qualify"),             # the rule of step 2 was not met
+            (dict(qualified, pairing="nearest"), "does not qualify"),     # met with every found mate, not this pairing
+            (dict(qualified, features_sha256="g"), "does not qualify"),   # decided on other features
+            ({"kind": "head", "build": "members", "features_sha256": {"members": "f"}}, "does not qualify")):
+        with pytest.raises(ValueError, match=message):
+            pm.freeze_head(official, features, "frozen", ceiling_report(), decision, pair, {})
+    with pytest.raises(ValueError, match="prompts held out"):
+        pm.freeze_head(official, features, "frozen", ceiling_report(split="topics8"), qualified, pair, {})
+    known = ceiling_report(head_alone_on_paired_rows={str(c): 0.95 for c in pm.C_GRID})
+    with pytest.raises(ValueError, match="does not know the passages"):
+        pm.freeze_head(official, features, "frozen", known, qualified, pair, {})
+    # The members' head is qualified by the rule of step 4.
+    built = {"kind": "head", "build": "members", "features_sha256": {"members": "f", "frozen": "x"}}
+    assert pm.freeze_head(official, features, "members", ceiling_report(), built, pair, {})["source"] == "members"
+    with pytest.raises(ValueError, match="does not qualify"):
+        pm.freeze_head(official, features, "members", ceiling_report(), dict(built, build="frozen"), pair, {})
+    with pytest.raises(ValueError, match="does not qualify"):
+        pm.freeze_head(official, features, "members", ceiling_report(), qualified, pair, {})

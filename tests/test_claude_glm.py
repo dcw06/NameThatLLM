@@ -197,7 +197,8 @@ def test_final_path_redistributes_the_fitted_current_system(tiny, tmp_path, monk
     test = train[["id", "text"]].sample(n=12, random_state=2).reset_index(drop=True)
     submission = claude_glm.predict_final(tmp_path / "specialist", tmp_path / "blend", test, tiny["model"],
                                           "snapshot", tmp_path / "submission.parquet", device="cpu",
-                                          probabilities=tmp_path / "scores" / "probabilities.parquet")
+                                          probabilities=tmp_path / "scores" / "probabilities.parquet",
+                                          qwen_features=tmp_path / "test-features.npz")
     assert extracted == [len(train), len(test)]
     fitted = joblib.load(tmp_path / "blend" / "blend.joblib")
     specialist = joblib.load(tmp_path / "specialist" / "specialist.joblib")
@@ -209,6 +210,12 @@ def test_final_path_redistributes_the_fitted_current_system(tiny, tmp_path, monk
     expected = np.asarray(LABELS)[final.argmax(axis=1)]
     assert submission["id"].tolist() == test["id"].tolist()
     assert submission.iloc[:, 1].tolist() == expected.tolist()
+    # The saved features are the ones the test rows were scored from, in their order: the
+    # prompt-mate head reads them, next to the official passages' archive of the fitted blend.
+    from ntl import mate_head
+
+    assert np.array_equal(mate_head.read_archive(tmp_path / "test-features.npz", test["id"].tolist()), qwen)
+    assert mate_head.read_archive(tmp_path / "blend" / "train-features.npz", train["id"].tolist()).shape == cached.shape
     # The saved scores are the redistributed probabilities the labels were taken from.
     saved = read_probabilities(tmp_path / "scores" / "probabilities.parquet", test["id"].tolist())
     assert np.allclose(saved, final, atol=1e-6)

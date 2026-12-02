@@ -268,6 +268,30 @@ def test_the_stage_command_writes_the_submission_and_checks_its_features(frozen,
     assert submission["id"].tolist() == test["id"].tolist()
     assert (submission["model"].to_numpy()[pair] == labels[truth[picked]][pair]).all()
     assert (submission["model"].to_numpy()[~pair] == labels[system.argmax(axis=1)][~pair]).all()
+    assert "head" not in stage
+    # The prompt-mate head's scores enter the mix before the stage: a head that is sure of
+    # another label decides a passage the system was unsure of, and a row of zeros leaves a
+    # passage as it was.
+    from ntl import mate_head
+
+    moved = np.flatnonzero(~pair)[:5]
+    others = [index for index in range(len(LABELS)) if index not in (GLM, FLASH)]
+    target = np.asarray([next(index for index in others if index != truth[picked][row]) for row in moved])
+    scores = np.zeros((len(test), len(LABELS)))
+    scores[moved] = np.log(1e-9)
+    scores[moved, target] = 0.0
+    np.savez(tmp_path / "head.npz", ids=test["id"].to_numpy().astype(str), scores=scores)
+    assert glm_stage.main([*arguments, "--head", str(tmp_path / "head.npz")]) == 0
+    stage = json.loads((tmp_path / "out" / "stage.json").read_text())
+    assert stage["head"] == {"with_a_mate": len(moved), "labels_changed": len(moved)}
+    with_head = pd.read_parquet(tmp_path / "submission.parquet")["model"].to_numpy()
+    assert (with_head[moved] == labels[target]).all()
+    untouched = np.setdiff1d(np.arange(len(test)), moved)
+    assert (with_head[untouched] == submission["model"].to_numpy()[untouched]).all()
+    assert np.array_equal(mate_head.read_scores(tmp_path / "head.npz", test["id"].tolist()), scores)
+    np.savez(tmp_path / "other.npz", ids=test["id"].to_numpy()[::-1].astype(str), scores=scores)
+    with pytest.raises(ValueError, match="other test passages"):
+        glm_stage.main([*arguments, "--head", str(tmp_path / "other.npz")])
     # Sources that name other passages: the features no longer reproduce, and the command says so.
     pd.DataFrame({"id": test["id"], "source_id": official["id"].to_numpy()[np.roll(picked, 1)]}).to_csv(
         tmp_path / "sources.csv", index=False)

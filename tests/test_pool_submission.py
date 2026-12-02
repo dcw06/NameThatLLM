@@ -429,3 +429,97 @@ def test_a_pair_recipe_of_another_system_or_on_the_first_backbone_is_refused(tmp
         with pytest.raises(ValueError, match=message):
             build(name, start_recipe=start, pair_recipe=pair, **glm)
     assert not any((tmp_path / name).exists() for name in "abcdefghij")
+
+
+def head_recipe(directory: Path, mix: Path, glm_recipe: Path, pair: Path, source: str = "frozen", **changes) -> Path:
+    """A frozen prompt-mate head recipe for this system (docs/prompt-mates.md)."""
+    recipe = {"kind": "prompt-mate-head-recipe", "source": source, "weight": 0.25, "c": 0.1, "components": 256,
+              "pairing": "margin", "margin": 0.02,
+              **{f"{name}_recipe_sha256": hashlib.sha256(path.read_bytes()).hexdigest()
+                 for name, path in (("pair", pair), ("mix", mix), ("glm", glm_recipe))},
+              "check": {"kind": "fitted-pairs", "heldout_balanced_accuracy": 0.38, "margin": 0.1,
+                        "min_balanced_accuracy": 0.48},
+              "validation": {"members_reproduce": [{"checkpoint": {"model_sha256": "e" * 64}},
+                                                   {"checkpoint": {"model_sha256": "b" * 64}}]}, **changes}
+    (directory / "head.json").write_text(json.dumps(recipe))
+    return directory / "head.json"
+
+
+def test_a_head_recipe_adds_the_prompt_mate_head_before_the_glm_stage(tmp_path, monkeypatch):
+    import base64
+    import zlib
+
+    current, specialist, mix, start = adapted_recipes(tmp_path / "recipes")
+    glm = glm_inputs(tmp_path / "recipes", mix, monkeypatch)
+    pair = pair_recipe(tmp_path / "recipes", mix, glm["glm_recipe"])
+    inputs = dict(styledistance_kernel=STYLE_KERNEL, start_recipe=start, pair_recipe=pair, **glm)
+    head = head_recipe(tmp_path / "recipes", mix, glm["glm_recipe"], pair)
+    helper.build("example_user", tmp_path / "frozen", current, specialist, mix, head_recipe=head, **inputs)
+    manifest = json.loads((tmp_path / "frozen" / "bundle-manifest.json").read_text())
+    assert manifest["head_recipe_sha256"] == hashlib.sha256(head.read_bytes()).hexdigest()
+    assert manifest["head"] == {"source": "frozen", "weight": 0.25, "c": 0.1, "components": 256, "margin": 0.02,
+                                "check": json.loads(head.read_text())["check"]}
+    assert "ntl/mate_head.py" in manifest["embedded_modules"] and "ntl/mate_features.py" not in manifest["embedded_modules"]
+    cells = code(tmp_path / "frozen")
+    source = "\n".join(cells)
+    assert "HEAD_RECIPE_PATH = '/kaggle/working/head-recipe.json'" in source and manifest["head_recipe_sha256"] in source
+    # The source is embedded compressed, and the cell still checks the hash of what it unpacks.
+    packed = cells[0].split("SOURCE_JSON = zlib.decompress(base64.b64decode(", 1)[1].split(")).decode()", 1)[0]
+    embedded = json.loads(zlib.decompress(base64.b64decode(ast.literal_eval(packed))))
+    assert sorted(embedded) == manifest["embedded_modules"] and "def kept_mates" in embedded["ntl/mate_head.py"]
+    assert "assert hashlib.sha256(SOURCE_JSON.encode()).hexdigest() == SOURCE_SHA256" in cells[0]
+    assert (tmp_path / "frozen" / "main.ipynb").stat().st_size < 450_000
+    # The incumbent's scoring keeps the test's features; the head reads them and the official
+    # passages' archive of the fitted blend, and its scores go to the GLM stage.
+    scoring = source[source.index("def score_and_mix"):source.index("# The incumbent is refit on every official row")]
+    assert '"--qwen-features", str(Path("/kaggle/temp") / (directory.name + "-qwen-features.npz"))' in scoring
+    stage = source[source.index("def glm_stage(test, directory, submission):"):]
+    order = [stage.index(marker) for marker in (
+        '"--train-features", str(Path(FIT_DIR) / "train-features.npz")',
+        '"--test-features", str(Path("/kaggle/temp") / (directory.name + "-qwen-features.npz"))',
+        'head_arguments += ["--sources", str(sources)]', 'run_runtime("ntl.mate_head", head_arguments)',
+        'arguments += ["--head", str(directory / "head.npz")]', '"-m", "ntl.glm_stage", *arguments')]
+    assert order == sorted(order) and "ntl.mate_features" not in source
+    # The members' head: each member's stage-1 checkpoint reads the official passages and the test.
+    members = head_recipe(tmp_path / "recipes", mix, glm["glm_recipe"], pair, source="members")
+    helper.build("example_user", tmp_path / "members", current, specialist, mix, head_recipe=members, **inputs)
+    manifest = json.loads((tmp_path / "members" / "bundle-manifest.json").read_text())
+    assert manifest["head"]["source"] == "members" and "ntl/mate_features.py" in manifest["embedded_modules"]
+    source = "\n".join(code(tmp_path / "members"))
+    stage = source[source.index("def glm_stage(test, directory, submission):"):]
+    order = [stage.index(marker) for marker in (
+        "(MODEL_DIR, START_DIR, START)", '(SECOND_MODEL_DIR, SECOND_START_DIR, PAIR_RECIPE["start"])',
+        '"ntl.mate_features", ["--input", TRAIN, test, "--model-path", model, "--checkpoint", checkpoint',
+        'run_runtime("ntl.mate_head", head_arguments)', '"-m", "ntl.glm_stage", *arguments')]
+    assert order == sorted(order) and "--qwen-features" not in source and '"--member-features"' in stage
+    # Without a head recipe nothing of the head is in the notebook, and the source is embedded as before.
+    helper.build("example_user", tmp_path / "plain", current, specialist, mix, **inputs)
+    plain = code(tmp_path / "plain")
+    assert "SOURCE_JSON = '" in plain[0] and "SOURCE_JSON = zlib.decompress(" not in plain[0]
+    assert 'run_runtime("ntl.mate_head"' not in "\n".join(plain) and "HEAD_RECIPE" not in "\n".join(plain)
+
+
+def test_a_head_recipe_of_another_system_or_without_its_pair_recipe_is_refused(tmp_path, monkeypatch):
+    current, specialist, mix, start = adapted_recipes(tmp_path / "recipes")
+    glm = glm_inputs(tmp_path / "recipes", mix, monkeypatch)
+    pair = pair_recipe(tmp_path / "recipes", mix, glm["glm_recipe"])
+    inputs = dict(styledistance_kernel=STYLE_KERNEL, start_recipe=start, **glm)
+
+    def build(name, head, **changes):
+        return helper.build("example_user", tmp_path / name, current, specialist, mix, head_recipe=head,
+                            **{**inputs, "pair_recipe": pair, **changes})
+
+    head = head_recipe(tmp_path / "recipes", mix, glm["glm_recipe"], pair)
+    with pytest.raises(ValueError, match="frozen for a pair recipe"):
+        build("a", head, pair_recipe=None)
+    for name, changes, message in (
+            ("b", {"pair_recipe_sha256": "0" * 64}, "frozen for another system"),
+            ("c", {"glm_recipe_sha256": "0" * 64}, "frozen for another system"),
+            ("d", {"weight": 0.0}, "with its fitted-pairs check"),
+            ("e", {"check": {"kind": "none"}}, "with its fitted-pairs check"),
+            ("f", {"source": "adapters"}, "with its fitted-pairs check")):
+        with pytest.raises(ValueError, match=message):
+            build(name, head_recipe(tmp_path / "recipes", mix, glm["glm_recipe"], pair, **changes))
+    other = {"members_reproduce": [{"checkpoint": {"model_sha256": "e" * 64}}, {"checkpoint": {"model_sha256": "c" * 64}}]}
+    with pytest.raises(ValueError, match="other checkpoints than the two members"):
+        build("g", head_recipe(tmp_path / "recipes", mix, glm["glm_recipe"], pair, source="members", validation=other))

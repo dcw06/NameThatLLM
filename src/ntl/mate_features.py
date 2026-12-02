@@ -78,14 +78,16 @@ def extract(frame: pd.DataFrame, model_path: str | Path, checkpoint_dir: str | P
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--input", type=Path, required=True, help="a CSV with id and text")
+    parser.add_argument("--input", type=Path, nargs="+", required=True,
+                        help="CSVs with id and text; their passages are read one file after the other")
     parser.add_argument("--model-path", type=Path, required=True)
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--record", type=Path, required=True, help="JSON of what pins the checkpoint")
     parser.add_argument("--output", type=Path, required=True, help="a .npz")
     parser.add_argument("--device", default="cuda:0")
     args = parser.parse_args(argv)
-    frame = pd.read_csv(args.input, dtype=str, keep_default_na=False)[["id", "text"]]
+    frame = pd.concat([pd.read_csv(path, dtype=str, keep_default_na=False)[["id", "text"]] for path in args.input],
+                      ignore_index=True)
     metadata = extract(frame, args.model_path, args.checkpoint, json.loads(args.record.read_text()), args.output,
                        args.device)
     print(json.dumps(metadata, indent=2))
