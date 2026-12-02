@@ -12,9 +12,10 @@ The scored run uses about 3.9 of its 9 hours, so a second member fits.
 quarter of the adapters' share given to the second member, the 0.645 system goes from
 0.6635 to **0.6739** with prompts held out (+1.04 points, 95% interval +0.22 to +1.85) and
 from 0.6687 to **0.6709** with subject areas held out (+0.22, interval −0.52 to +1.00). See
-the [result](#result-december-1-2026). The [submission notebook](#submission-notebook) ran
-privately on December 1, 2026 and passed every check (version 2). It is not submitted:
-that is the owner's decision.
+the [result](#result-december-1-2026). The [submission notebook](#submission-notebook)
+passed every check and was submitted on December 1, 2026 (59223283): **0.653** on the
+public leaderboard, against 0.645 before. A gain of 0.8 points is within what one public
+score varies by; see the [submission result](#submission-result-59223283-december-1-2026-utc).
 
 **References:**
 - the 0.645 system (59116106): 0.6635 with prompts held out, 0.6653 with subject areas held
@@ -565,10 +566,31 @@ needs 490 and 23.
   and +0.22 on the other. A public study found that identical code varies by up to 1.2
   points between submissions, so one public score cannot confirm a gain of this size.
 
-To submit version 2 (the owner's step):
+### Submission result (59223283, December 1, 2026 UTC)
+
+Version 2 was submitted once, by the owner, at 21:00 UTC:
 
 ```sh
 .venv/bin/kaggle competitions submit name-that-llm \
   -k daichongwei06/name-that-llm-two-member-submission -v 2 -f submission.parquet \
   -m "0.645 system with a second adapter member on Mistral-7B-v0.3 at a quarter of the adapters' share"
 ```
+
+| System | Prompts held out | Subject areas held out | Public leaderboard |
+| --- | ---: | ---: | ---: |
+| The 0.645 system (59116106) | 0.6635 | 0.6687 | 0.645 |
+| With the second member at a quarter of the adapters' share (59223283) | 0.6739 | 0.6709 | **0.653** |
+| Change, in points | +1.04 | +0.22 | **+0.8** |
+
+- **The public gain lies between the two offline gains.**
+- **One public score does not establish it.** A public study of this leaderboard found that
+  identical code varies by up to 1.2 points between submissions, and the gain is 0.8. The
+  evidence that the second member helps is the offline comparison with prompts held out
+  (interval +0.22 to +1.85), together with a public score that moved the same way.
+- **The public score is 2.1 and 1.8 points below the two offline estimates.** For the 0.645
+  system the gaps were 1.8 and 2.4.
+- **The score says the GLM stage ran in the scored rerun,** on the original segment
+  datasets. The rerun leaves no log, and the system scored 0.616 without the stage.
+- **Cost:** about 23 GPU hours of Kaggle quota for the second member: 15.7 for stage 1,
+  4.3 for stage 2, 2.7 for the notebook's private run, and 0.6 for the probe and two
+  launches that stopped early.

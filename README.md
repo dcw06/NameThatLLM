@@ -2,9 +2,9 @@
 
 Given a passage of AI-generated text, can you tell which of **18 language models** wrote it? This project builds and evaluates classifiers for Kaggle’s Name That LLM competition.
 
-The best submission reached **64.5% balanced accuracy** on Kaggle’s public leaderboard, up from **36.0%** for the CPU baseline (**+28.5 percentage points**).
+The best submission reached **65.3% balanced accuracy** on Kaggle’s public leaderboard, up from **36.0%** for the CPU baseline (**+29.3 percentage points**).
 
-[Competition](https://www.kaggle.com/competitions/name-that-llm) · [Best submission write-up](docs/glm-likelihood.md#submission-result-59116106-november-29-2026-utc) · [Try the baseline](#run-locally)
+[Competition](https://www.kaggle.com/competitions/name-that-llm) · [Best submission write-up](docs/second-member.md#submission-result-59223283-december-1-2026-utc) · [Try the baseline](#run-locally)
 
 ## Results
 
@@ -17,9 +17,10 @@ Balanced accuracy averages recall across the 18 model labels, giving each label 
 | [Claude–GLM specialist](docs/claude-glm.md#submission-result) | Used Qwen and StyleDistance features to refine predictions across seven Claude and GLM labels | 42.9% |
 | [Stage 1 · Open Pool pretraining](docs/pool-pretrain.md#submission-result-59071493-november-28-2026) | Trained Qwen adapters on a public pool of 218,186 passages and blended them with the previous system | 57.3% |
 | [Stage 2 · Competition-data adaptation](docs/pool-adapt.md#submission-result-59086151-november-29-2026-utc) | Continued training those adapters on the official training passages and reweighted the blend | 61.6% |
-| [GLM likelihood specialist](docs/glm-likelihood.md#submission-result-59116106-november-29-2026-utc) | Used likelihood scores from GLM 5.3 and GLM 5.3 Flash to refine predictions on passages most likely to be from either model | **64.5%** |
+| [GLM likelihood specialist](docs/glm-likelihood.md#submission-result-59116106-november-29-2026-utc) | Used likelihood scores from GLM 5.3 and GLM 5.3 Flash to refine predictions on passages most likely to be from either model | 64.5% |
+| [Second set of adapters](docs/second-member.md#submission-result-59223283-december-1-2026-utc) | Trained the same adapters on Mistral-7B-v0.3 and gave them a quarter of the adapters’ share of the blend | **65.3%** |
 
-On the 2,699 labeled competition passages, the best system scored **66.35%** in validation with prompts held out and **66.53%** with entire subject areas held out. The GLM specialist raised recall from **33% to 74%** for GLM 5.3 and from **41% to 77%** for GLM 5.3 Flash on the prompt split. [See the validation results](docs/glm-likelihood.md#results-november-28-2026).
+On the 2,699 labeled competition passages, the best system scored **67.39%** in validation with prompts held out and **67.09%** with entire subject areas held out ([details](docs/second-member.md#result-december-1-2026)). The GLM specialist raised recall from **33% to 74%** for GLM 5.3 and from **41% to 77%** for GLM 5.3 Flash on the prompt split. [See the validation results](docs/glm-likelihood.md#results-november-28-2026).
 
 ## Run locally
 
@@ -53,7 +54,7 @@ The [Kaggle workflow](docs/kaggle.md) shows how to prepare dependencies and mode
 
 ## Experiment notes
 
-The largest leaderboard gain came from pretraining on the public Open Pool (**+14.4 points**). Early [QLoRA adaptation](docs/lora.md) and a [Gemini 3.7 vs. 3.8 Flash specialist](docs/gemini-pair.md) produced little change in held-out scores. A [second set of adapters on Mistral-7B-v0.3](docs/second-member.md) is in progress.
+The largest leaderboard gain came from pretraining on the public Open Pool (**+14.4 points**). Early [QLoRA adaptation](docs/lora.md) and a [Gemini 3.7 vs. 3.8 Flash specialist](docs/gemini-pair.md) produced little change in held-out scores. A [second set of adapters on Mistral-7B-v0.3](docs/second-member.md) added **+0.8 points**, which is less than a public score varies between identical submissions (up to 1.2 points).
 
 <details>
 <summary>More experiment records</summary>

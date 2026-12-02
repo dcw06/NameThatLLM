@@ -9,7 +9,8 @@ areas held out: +3.7 and +3.6 points, both intervals above zero. Recall of GLM 5
 from 33% to 74% and of GLM 5.3 Flash from 41% to 77%. The [decision rule](#decision-rule) is
 met. See [Results](#results-november-28-2026). Submitted on November 29, 2026 (59116106),
 the system with this stage scored **0.645** on the public leaderboard: +2.9 points over the
-0.616 system, about four fifths of the offline gain. It is the current best system. See
+0.616 system, about four fifths of the offline gain. It was the best system until a
+[second set of adapters](second-member.md) was added on December 1, 2026 (0.653). See
 [Submission result](#submission-result-59116106-november-29-2026-utc).
 
 **Why.** The system this started from (¼ incumbent + ¾ [stage-2 adapters](pool-adapt.md), 0.616
