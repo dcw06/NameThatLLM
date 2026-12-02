@@ -12,7 +12,8 @@ Step 2, `found`, puts the official passages into simulated test sets among Open 
 of other prompts, finds each passage's mate from the texts of its set, and leaves some
 passages without one. Each fold keeps the setting it took in step 1. Step 3 is step 2 on
 other sets with the pairing `margin`, which keeps a found mate only when it is clearly the
-nearest text.
+nearest text. Step 4 gives the head the features of the two pool-pretrained members
+(`ntl.mate_features`) in place of the frozen ones, and `decide-head` says which head is built.
 """
 
 from __future__ import annotations
@@ -28,7 +29,7 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import balanced_accuracy_score, recall_score
 
-from . import ensemble
+from . import ensemble, pool_submit
 from . import glm_likelihood as gl
 from .constants import LABELS
 from .data import fingerprint_frame, read_probabilities, read_train
@@ -61,6 +62,13 @@ PAIRINGS_BY_TEXT = ("nearest", "margin")
 TOLERANCE = 0.002
 # The same passages extracted again must give the cached features to within this.
 MAX_FEATURE_DIFFERENCE = 1e-3
+# Features far wider than there are training passages (the members' 65,536 values): their
+# principal directions come from the passages' Gram matrix, and they are projected in pieces.
+WIDE = 8
+PIECE_ABOVE, PIECE = 100_000_000, 256
+# Step 4: the members' head is built when it is above the frozen-feature head on every
+# split with a mate for every passage, and by this much on one.
+MIN_ADVANTAGE = 0.002
 
 
 @dataclass(frozen=True)
@@ -71,7 +79,10 @@ class Projection:
     basis: np.ndarray   # features x components
 
     def __call__(self, features: np.ndarray) -> np.ndarray:
-        return (features / self.scale) @ self.basis
+        if features.size <= PIECE_ABOVE:
+            return (features / self.scale) @ self.basis
+        return np.vstack([(features[start:start + PIECE] / self.scale) @ self.basis
+                          for start in range(0, len(features), PIECE)])
 
 
 def true_mates(prompts: np.ndarray, rng: np.random.Generator) -> np.ndarray:
@@ -94,7 +105,12 @@ def fit_projection(features: np.ndarray, prompts: np.ndarray, components: int = 
         centred[rows] -= centred[rows].mean(axis=0)
     scale = centred.std(axis=0)
     scale[scale == 0] = 1.0
-    _, _, directions = np.linalg.svd(centred / scale, full_matrices=False)
+    centred /= scale
+    if centred.shape[1] > WIDE * centred.shape[0]:
+        values, vectors = np.linalg.eigh(centred @ centred.T)
+        top = np.argsort(values)[::-1][:components]
+        return Projection(scale, centred.T @ (vectors[:, top] / np.sqrt(values[top])))
+    _, _, directions = np.linalg.svd(centred, full_matrices=False)
     return Projection(scale, directions[:components].T)
 
 
@@ -386,13 +402,14 @@ def fold_heads(features: np.ndarray, extra: np.ndarray | None, truth: np.ndarray
                folds: np.ndarray, settings: list[tuple], components: int = COMPONENTS) -> list[FoldHead]:
     """Each fold's head at the fold's own setting (weight, C), fit on the other folds as in
     step 1, with every passage a mate can be (`extra`: the distractors) projected for it."""
-    stacked, heads = features if extra is None else np.vstack([features, extra]), []
+    heads = []
     for fold, (weight, c) in zip(sorted(set(folds)), settings, strict=True):
         rest = folds != fold
         if c is None:
             heads.append(FoldHead(~rest, None, None, 0.0))
             continue
-        projected = fit_projection(features[rest], prompts[rest], components)(stacked)
+        projection = fit_projection(features[rest], prompts[rest], components)
+        projected = projection(features) if extra is None else np.vstack([projection(features), projection(extra)])
         pairs, labels = differences(projected[:len(truth)][rest], truth[rest], prompts[rest])
         heads.append(FoldHead(~rest, projected, fit_head(pairs, labels, c), weight))
     return heads
@@ -510,6 +527,68 @@ def extracted_again(path: Path, official: pd.DataFrame, features: np.ndarray) ->
     return {"rows": len(rows), "max_difference_in_standard_deviations": difference}
 
 
+def read_member_features(paths: list[Path], official: pd.DataFrame, distractor_ids: list[str] | None = None,
+                         ) -> tuple[np.ndarray, np.ndarray | None]:
+    """The members' features side by side (float32): the official passages in their order
+    and, when their ids are given, the distractors. Each archive of `ntl.mate_features` holds
+    the official passages first and then the distractors."""
+    ids = official["id"].astype(str).tolist() + list(distractor_ids or [])
+    stacked, width = None, None
+    for index, path in enumerate(paths):
+        archive = np.load(path, allow_pickle=False)
+        held = [str(value) for value in archive["ids"]]
+        if held[:len(ids)] != ids or (distractor_ids is not None and len(held) != len(ids)):
+            raise ValueError(f"{path} does not hold the official passages and then the distractors, in their order")
+        part = archive["features"]
+        if stacked is None:
+            width = part.shape[1]
+            stacked = np.empty((len(ids), width * len(paths)), dtype=np.float32)
+        if part.shape[1] != width:
+            raise ValueError("The members' features differ in width")
+        stacked[:, index * width:(index + 1) * width] = part[:len(ids)]
+    if stacked is None or not np.isfinite(stacked).all():
+        raise ValueError("The members' features are missing or not finite")
+    return stacked[:len(official)], (None if distractor_ids is None else stacked[len(official):])
+
+
+def members_reproduce(paths: list[Path], recorded: list[Path], official: pd.DataFrame) -> list[dict]:
+    """Each member's probabilities for the official passages against the ones its own
+    training run recorded at that checkpoint, by the check of the submission notebook."""
+    if len(paths) != len(recorded):
+        raise ValueError("Give one table of recorded scores for each member")
+    ids, reports = official["id"].astype(str).tolist(), []
+    for path, table in zip(paths, recorded):
+        archive = np.load(path, allow_pickle=False)
+        report = pool_submit.reproduce(archive["probabilities"][:len(ids)], ids, pd.read_parquet(table))
+        report["checkpoint"] = json.loads(str(archive["metadata"]))["checkpoint"]
+        if [str(value) for value in archive["ids"][:len(ids)]] != ids or not report["reproduced"]:
+            raise ValueError(f"{path} does not reproduce the scores its checkpoint's run recorded: {report}")
+        reports.append(report)
+    return reports
+
+
+def decide_head(members: list[dict], frozen: list[dict]) -> dict:
+    """Which head is built (step 4). The members' head: when it meets the rule of step 2,
+    and with a mate for every passage it is above the frozen-feature head on every split, by
+    `MIN_ADVANTAGE` or more on one. Otherwise the frozen-feature head. Both are scored on the
+    same simulated sets."""
+    rule = decide_found(members)
+    decide_found(frozen)                                      # complete, and of one candidate
+    sets = {(report["scenario"], report["split"]): report["mates_sha256"] for report in frozen}
+    if (any(sets.get((report["scenario"], report["split"])) != report["mates_sha256"] for report in members)
+            or members[0]["pairing"] != frozen[0]["pairing"]
+            or members[0]["features_sha256"] == frozen[0]["features_sha256"]):
+        raise ValueError("The two heads are not scored on the same sets with the same pairing, or are one head")
+    scored = {report["split"]: report["systems"]["candidate"]["balanced_accuracy"]
+              for report in frozen if report["scenario"] == "A"}
+    advantage = {report["split"]: report["systems"]["candidate"]["balanced_accuracy"] - scored[report["split"]]
+                 for report in members if report["scenario"] == "A"}
+    ahead = all(value > 0 for value in advantage.values()) and any(value >= MIN_ADVANTAGE for value in advantage.values())
+    return {"kind": "head", "min_advantage": MIN_ADVANTAGE, "members_meet_the_rule": rule["met"],
+            "members_minus_frozen_with_a_mate_for_every_passage": advantage, "members_ahead": ahead,
+            "build": "members" if rule["met"] and ahead else "frozen", "members": rule["by_scenario"]}
+
+
 def read_features(path: Path, official: pd.DataFrame) -> np.ndarray:
     """The frozen features of the official passages, in their order."""
     archive = np.load(path, allow_pickle=False)
@@ -552,16 +631,32 @@ def read_submitted(args: argparse.Namespace, official: pd.DataFrame) -> tuple[np
     return folds, system, member_log, stage
 
 
+def features_sha256(args: argparse.Namespace) -> str:
+    """Identity of the head's features: the frozen archive, or the members' archives."""
+    if (args.features is None) == (args.member_features is None):
+        raise ValueError("Give the frozen features or the members' features, one of the two")
+    if args.features is not None:
+        return sha256_file(args.features)
+    return "+".join(sha256_file(path) for path in args.member_features)
+
+
 def _ceiling(args: argparse.Namespace) -> int:
     official = read_train(args.train)
     folds, system, member_log, stage = read_submitted(args, official)
-    features = read_features(args.features, official)
+    pin, reproduced = features_sha256(args), None
+    if args.features is not None:
+        features = read_features(args.features, official)
+    else:
+        reproduced = members_reproduce(args.member_features, args.member_recorded, official)
+        features, _ = read_member_features(args.member_features, official)
     rng = np.random.default_rng(args.seed)
     mates = [true_mates(official["prompt_id"].to_numpy(), rng) for _ in range(args.pairings)]
     report = compare(official, folds, system, member_log, features, mates, seed=args.seed, **stage)
-    report.update(kind="ceiling", split=args.split, seed=args.seed, features_sha256=sha256_file(args.features),
+    report.update(kind="ceiling", split=args.split, seed=args.seed, features_sha256=pin,
                   pair_recipe_sha256=sha256_file(args.pair_recipe), folds_sha256=sha256_file(args.folds),
                   second_comparison_sha256=sha256_file(args.second_comparison))
+    if reproduced is not None:
+        report["members_reproduce"] = reproduced
     args.output_dir.mkdir(parents=True, exist_ok=True)
     _json(args.output_dir / f"ceiling-{args.split}.json", report)
     print(json.dumps({key: report[key] for key in ("option_by_fold", "candidate_by_option_all_rows",
@@ -624,14 +719,21 @@ def _mates(args: argparse.Namespace) -> int:
 def _found(args: argparse.Namespace) -> int:
     official = read_train(args.train)
     folds, system, member_log, stage = read_submitted(args, official)
-    features, ceiling = read_features(args.features, official), json.loads(args.ceiling.read_text())
-    pins = {"features_sha256": sha256_file(args.features), "pair_recipe_sha256": sha256_file(args.pair_recipe),
+    ceiling = json.loads(args.ceiling.read_text())
+    pins = {"features_sha256": features_sha256(args), "pair_recipe_sha256": sha256_file(args.pair_recipe),
             "folds_sha256": sha256_file(args.folds)}
     if (ceiling["kind"], ceiling["split"]) != ("ceiling", args.split) or any(ceiling[key] != pins[key] for key in pins):
         raise ValueError("The ceiling report is for another split, other features or another system")
     distractors, manifest = read_distractors(args.distractors, official)
-    extra = read_extra_features(args.distractor_features, distractors["id"].tolist(), args.features)
-    again = extracted_again(args.extracted_again, official, features)
+    if args.features is not None:
+        if args.distractor_features is None or args.extracted_again is None:
+            raise ValueError("The frozen features need the distractors' archives and the passages extracted again")
+        features = read_features(args.features, official)
+        extra = read_extra_features(args.distractor_features, distractors["id"].tolist(), args.features)
+        again = extracted_again(args.extracted_again, official, features)
+    else:
+        again = members_reproduce(args.member_features, args.member_recorded, official)
+        features, extra = read_member_features(args.member_features, official, distractors["id"].tolist())
     archive = np.load(args.mates, allow_pickle=False)
     recorded = json.loads(str(archive["metadata"]))
     if (recorded["distractor_ids_sha256"] != manifest["ids_sha256"]
@@ -645,7 +747,7 @@ def _found(args: argparse.Namespace) -> int:
                   sets_seed=recorded["seed"],
                   set_size=recorded["set_size"], distractor_ids_sha256=manifest["ids_sha256"],
                   ceiling_sha256=sha256_file(args.ceiling), mates_sha256=sha256_file(args.mates),
-                  distractor_features_sha256=[sha256_file(path) for path in args.distractor_features],
+                  distractor_features_sha256=[sha256_file(path) for path in args.distractor_features or []],
                   extracted_again=again, **pins)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     _json(args.output_dir / f"found-{recorded['scenario']}-{args.split}.json", report)
@@ -658,6 +760,15 @@ def _found(args: argparse.Namespace) -> int:
 def _decide_found(args: argparse.Namespace) -> int:
     decision = decide_found([json.loads(path.read_text()) for path in args.reports])
     decision["reports"] = {str(path): sha256_file(path) for path in args.reports}
+    _json(args.output, decision)
+    print(json.dumps(decision, indent=2))
+    return 0
+
+
+def _decide_head(args: argparse.Namespace) -> int:
+    decision = decide_head([json.loads(path.read_text()) for path in args.members],
+                           [json.loads(path.read_text()) for path in args.frozen])
+    decision["reports"] = {str(path): sha256_file(path) for path in [*args.members, *args.frozen]}
     _json(args.output, decision)
     print(json.dumps(decision, indent=2))
     return 0
@@ -683,8 +794,13 @@ def _submitted_arguments(one: argparse.ArgumentParser) -> None:
     for model in gl.MODELS:
         one.add_argument(f"--{model}", type=Path, nargs="+", required=True,
                          help=f"the public {model}_features.csv tables the GLM stage was compared on")
-    one.add_argument("--features", type=Path, required=True,
+    one.add_argument("--features", type=Path,
                      help="the frozen Qwen3-8B-Base features of the official passages (.npz)")
+    one.add_argument("--member-features", type=Path, nargs="+",
+                     help="instead: the archives of ntl.mate_features, one per member, for the official "
+                          "passages and then the distractors")
+    one.add_argument("--member-recorded", type=Path, nargs="+", default=[],
+                     help="with --member-features: official-stepNNNNNN.parquet of each member's checkpoint")
     one.add_argument("--seed", type=int, default=2026)
     one.add_argument("--output-dir", type=Path, required=True)
 
@@ -719,10 +835,10 @@ def main(argv: list[str] | None = None) -> int:
     _submitted_arguments(found)
     found.add_argument("--ceiling", type=Path, required=True, help="ceiling-SPLIT.json: the settings by fold")
     found.add_argument("--distractors", type=Path, required=True, help="the .csv of `distractors`")
-    found.add_argument("--distractor-features", type=Path, nargs="+", required=True,
-                       help="the GPU notebook's feature archives of the distractors, in their order")
-    found.add_argument("--extracted-again", type=Path, required=True,
-                       help="the GPU notebook's archive of official passages extracted again")
+    found.add_argument("--distractor-features", type=Path, nargs="+",
+                       help="frozen features: the GPU notebook's archives of the distractors, in their order")
+    found.add_argument("--extracted-again", type=Path,
+                       help="frozen features: the GPU notebook's archive of official passages extracted again")
     found.add_argument("--mates", type=Path, required=True, help="the .npz of `mates` for the scenario")
     found.add_argument("--pairing", choices=PAIRINGS_BY_TEXT, default="nearest",
                        help="which mates found by text the candidate keeps")
@@ -731,6 +847,13 @@ def main(argv: list[str] | None = None) -> int:
     build.add_argument("--reports", type=Path, nargs="+", required=True, help="found-SCENARIO-SPLIT.json of `found`")
     build.add_argument("--output", type=Path, required=True)
     build.set_defaults(run=_decide_found)
+    which = commands.add_parser("decide-head", help="step 4: which head is built")
+    which.add_argument("--members", type=Path, nargs="+", required=True,
+                       help="found-SCENARIO-SPLIT.json of the head on the members' features")
+    which.add_argument("--frozen", type=Path, nargs="+", required=True,
+                       help="found-SCENARIO-SPLIT.json of the frozen-feature head on the same sets")
+    which.add_argument("--output", type=Path, required=True)
+    which.set_defaults(run=_decide_head)
     args = parser.parse_args(argv)
     return args.run(args)
 

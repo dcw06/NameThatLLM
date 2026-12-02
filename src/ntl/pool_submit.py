@@ -145,16 +145,13 @@ def score(texts: list[str], model_path: str | Path, checkpoint_dir: str | Path, 
     return score_checkpoint(texts, model_path, checkpoint_dir, _checked_recipe(recipe)["checkpoint"], scratch, device)
 
 
-def score_checkpoint(texts: list[str], model_path: str | Path, checkpoint_dir: str | Path, saved: dict,
-                     scratch: str | Path, device: str = "cuda:0") -> tuple[np.ndarray, dict]:
-    """Class probabilities for every text from one pinned checkpoint, on the backbone
-    snapshot it was trained on."""
+def load_checkpoint(model_path: str | Path, checkpoint_dir: str | Path, saved: dict, device: str = "cuda:0") -> Trainer:
+    """One pinned checkpoint, loaded on the backbone snapshot it was trained on."""
     if not pinned_checkpoint(saved):
         raise ValueError("The record does not pin a checkpoint")
     weights = Path(checkpoint_dir) / "model.pt"
     if sha256_file(weights) != saved["model_sha256"]:
         raise ValueError("The checkpoint is not the one the recipe was frozen for")
-    started = time.perf_counter()
     trainer = Trainer(model_path, config_from(saved["config"]), device)
     if trainer.manifest.get("revision") != saved["model_revision"]:
         raise ValueError("The checkpoint was trained on another backbone snapshot")
@@ -162,6 +159,15 @@ def score_checkpoint(texts: list[str], model_path: str | Path, checkpoint_dir: s
     if payload["labels"] != list(LABELS):
         raise ValueError("The checkpoint's head was trained for other labels")
     trainer.load_state(payload["state"])
+    return trainer
+
+
+def score_checkpoint(texts: list[str], model_path: str | Path, checkpoint_dir: str | Path, saved: dict,
+                     scratch: str | Path, device: str = "cuda:0") -> tuple[np.ndarray, dict]:
+    """Class probabilities for every text from one pinned checkpoint, on the backbone
+    snapshot it was trained on."""
+    started = time.perf_counter()
+    trainer = load_checkpoint(model_path, checkpoint_dir, saved, device)
     loaded = time.perf_counter()
     scratch = Path(scratch)
     scratch.mkdir(parents=True, exist_ok=True)

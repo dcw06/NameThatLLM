@@ -81,3 +81,42 @@ def test_the_builder_refuses_passages_that_are_not_the_selected_ones(tmp_path):
     path, _ = selection(tmp_path, rows=5)                           # a half would break a batch of two
     with pytest.raises(ValueError, match="even number"):
         helper.build("example_user", tmp_path / "bundle", path)
+
+
+def member_records():
+    """What pins the two members' stage-1 checkpoints: the default backbone, then the other."""
+    from ntl import neural
+
+    revisions = [neural.BACKBONES[name]["revision"] for name in ("Qwen/Qwen3-8B-Base", "mistralai/Mistral-7B-v0.3")]
+    return [{"kernel": f"example_user/pool-pretrain-{index}/1", "name": f"checkpoint-00000{index}", "step": index,
+             "model_sha256": str(index) * 64, "config": {"eval_batch": 32}, "model_revision": revision,
+             "pool_sha256": pool_pretrain.POOL_SHA256} for index, revision in enumerate(revisions, start=1)]
+
+
+def test_the_members_notebook_pins_both_checkpoints_and_scores_official_passages_first(tmp_path):
+    path, frame = selection(tmp_path, rows=5)                       # one pass: no halves to keep even
+    records = member_records()
+    result = helper.build_members("example_user", tmp_path / "bundle", path, records)
+    assert result["kernel_id"] == "example_user/" + helper.MEMBERS_SLUG
+    metadata = json.loads((tmp_path / "bundle" / "kernel-metadata.json").read_text())
+    assert metadata["is_private"] and metadata["enable_gpu"] and metadata["enable_internet"] is False
+    assert metadata["kernel_sources"][-2:] == [record["kernel"] for record in records]
+    assert len(metadata["kernel_sources"]) == 6 and metadata["dataset_sources"] == []
+    manifest = json.loads((tmp_path / "bundle" / "bundle-manifest.json").read_text())
+    assert [entry["model_sha256"] for entry in manifest["checkpoints"]] == ["1" * 64, "2" * 64]
+    source = code(tmp_path / "bundle")
+    assert json.loads(ast.literal_eval(source.split("RECORDS_JSON = ", 1)[1].split("\n", 1)[0])) == records
+    assert "holds the pinned weights" in source and "MEMBER_MODELS = [MODEL_DIR, SECOND_MODEL_DIR]" in source
+    assert source.count("SECOND_MODEL_DIR = None") == 1 and "mistralai/Mistral-7B-v0.3" in source
+    assert "pd.concat([official, chosen], ignore_index=True)" in source and '"ntl.mate_features"' in source
+    assert "The passages are not the selected ones" in source
+    embedded = json.loads(ast.literal_eval(source.split("SOURCE_JSON = ", 1)[1].split("\n", 1)[0]))
+    assert {"ntl/mate_features.py", "ntl/pool_submit.py", "ntl/pool_pretrain.py"} <= set(embedded)
+    assert not {"ntl/prompt_mates.py", "ntl/glm_likelihood.py"} & set(embedded)
+    # The first member is on the default backbone, the second on the other one, both pinned.
+    with pytest.raises(ValueError, match="first member and then of the second"):
+        helper.build_members("example_user", tmp_path / "bundle", path, records[::-1])
+    with pytest.raises(ValueError, match="first member and then of the second"):
+        helper.build_members("example_user", tmp_path / "bundle", path, records[:1])
+    with pytest.raises(ValueError, match="not pretrained on the audited pool"):
+        helper.build_members("example_user", tmp_path / "bundle", path, [records[0], dict(records[1], pool_sha256="x")])

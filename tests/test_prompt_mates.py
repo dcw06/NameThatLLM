@@ -1,6 +1,8 @@
 """The head reads the difference between two passages of one prompt; its weight and its
 regularization are chosen by fold from the other folds, and at weight 0 nothing changes."""
 
+import json
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -9,6 +11,7 @@ from test_glm_likelihood import official_frame
 from ntl import glm_likelihood as gl
 from ntl import prompt_mates as pm
 from ntl.constants import LABELS
+from ntl.data import write_probabilities
 from ntl.pool_pretrain import targets_of
 
 STAGE = {"glm_weight": 1.0, "select": gl.SELECT, "cover": 0.5}
@@ -354,3 +357,99 @@ def test_the_building_rule_needs_every_scenario_on_every_split_of_one_candidate(
         pm.decide_found(complete[:-1] + [found("C", "topics8", 0.0, pairing="margin")])
     with pytest.raises(ValueError, match="differ in sets_seed"):         # reports on two draws of the sets
         pm.decide_found(complete[:-1] + [found("C", "topics8", 0.0, sets_seed=2027)])
+
+
+# Step 4: the head on the members' features.
+
+def test_wide_features_are_projected_as_narrow_ones_are(monkeypatch):
+    official, truth, folds, features = setting(width=40)
+    prompts = official["prompt_id"].to_numpy()
+    mates = [pm.true_mates(prompts, np.random.default_rng(1))]
+    narrow = pm.heads_out_of_fold(features, truth, prompts, folds, mates, components=20, c_grid=(0.1,))[0.1][0]
+    # The same features through the Gram matrix of the passages, and projected in pieces.
+    monkeypatch.setattr(pm, "WIDE", 0)
+    monkeypatch.setattr(pm, "PIECE_ABOVE", 0)
+    monkeypatch.setattr(pm, "PIECE", 7)
+    wide = pm.heads_out_of_fold(features.astype(np.float32), truth, prompts, folds, mates, components=20,
+                                c_grid=(0.1,))[0.1][0]
+    assert np.abs(wide - narrow).max() < 1e-2 and (wide.argmax(axis=1) == narrow.argmax(axis=1)).mean() > 0.99
+    projection = pm.fit_projection(features, prompts, components=20)
+    assert projection.basis.shape == (40, 20)
+    assert np.allclose(projection(features[:9]), np.vstack([projection(features[:5]), projection(features[5:9])]))
+
+
+def member_archive(path, ids, features, probabilities):
+    np.savez(path, ids=np.asarray(ids).astype(str), features=features.astype(np.float16), probabilities=probabilities,
+             metadata=np.array(json.dumps({"checkpoint": {"name": path.stem}})))
+    return path
+
+
+def test_the_members_features_lie_side_by_side_official_passages_first(tmp_path):
+    official, rng = official_frame(2), np.random.default_rng(0)
+    ids, others = official["id"].tolist(), ["d0", "d1", "d2"]
+    values = [rng.normal(size=(len(ids) + 3, 6)).astype(np.float16) for _ in range(2)]
+    scores = rng.dirichlet(np.ones(len(LABELS)), size=len(ids) + 3)
+    paths = [member_archive(tmp_path / f"member{index}.npz", ids + others, value, scores)
+             for index, value in enumerate(values)]
+    features, extra = pm.read_member_features(paths, official, others)
+    assert features.dtype == np.float32 and features.shape == (len(ids), 12) and extra.shape == (3, 12)
+    assert np.array_equal(features[:, :6], values[0][:len(ids)]) and np.array_equal(extra[:, 6:], values[1][len(ids):])
+    alone, nothing = pm.read_member_features(paths, official)
+    assert nothing is None and np.array_equal(alone, features)
+    with pytest.raises(ValueError, match="official passages and then the distractors"):
+        pm.read_member_features(paths, official, others[::-1])
+    with pytest.raises(ValueError, match="official passages and then the distractors"):
+        pm.read_member_features(paths, official, others[:2])
+    with pytest.raises(ValueError, match="differ in width"):
+        pm.read_member_features([paths[0], member_archive(tmp_path / "thin.npz", ids + others, values[1][:, :4], scores)],
+                                official, others)
+
+
+def test_a_member_must_reproduce_the_scores_its_checkpoints_run_recorded(tmp_path):
+    official, rng = official_frame(2), np.random.default_rng(0)
+    ids = official["id"].tolist()
+    scores = rng.dirichlet(np.ones(len(LABELS)), size=len(ids) + 2)
+    recorded = write_probabilities(ids, scores[:len(ids)], tmp_path / "official-step000006.parquet")
+    assert len(recorded) == len(ids)
+    path = member_archive(tmp_path / "member.npz", ids + ["d0", "d1"], rng.normal(size=(len(ids) + 2, 4)), scores)
+    reports = pm.members_reproduce([path], [tmp_path / "official-step000006.parquet"], official)
+    assert reports[0]["reproduced"] and reports[0]["argmax_agreement"] == 1.0 and reports[0]["rows"] == len(ids)
+    assert reports[0]["checkpoint"] == {"name": "member"}
+    other = member_archive(tmp_path / "other.npz", ids + ["d0", "d1"], rng.normal(size=(len(ids) + 2, 4)),
+                           np.roll(scores, 1, axis=1))
+    with pytest.raises(ValueError, match="does not reproduce"):
+        pm.members_reproduce([other], [tmp_path / "official-step000006.parquet"], official)
+    with pytest.raises(ValueError, match="one table of recorded scores for each member"):
+        pm.members_reproduce([path, path], [tmp_path / "official-step000006.parquet"], official)
+
+
+def heads(a, frozen_a=(0.006, 0.004), **changes):
+    members = [dict(report, features_sha256="members", mates_sha256=report["scenario"], **changes) for report in reports(a)]
+    frozen = [dict(report, mates_sha256=report["scenario"]) for report in reports(frozen_a)]
+    return members, frozen
+
+
+@pytest.mark.parametrize("a, build", [
+    ((0.009, 0.005), "members"),    # above the frozen head on both splits, by 0.2 points on one
+    ((0.008, 0.004), "frozen"),     # level on one split
+    ((0.007, 0.005), "frozen"),     # above on both, by 0.2 points on neither
+    ((0.012, 0.003), "frozen"),     # far ahead on one split and behind on the other
+])
+def test_the_members_head_is_built_only_when_it_is_ahead_of_the_frozen_one(a, build):
+    decision = pm.decide_head(*heads(a))
+    assert decision["build"] == build and decision["members_meet_the_rule"]
+    assert decision["members_minus_frozen_with_a_mate_for_every_passage"]["prompts"] == pytest.approx(a[0] - 0.006)
+
+
+def test_the_two_heads_are_compared_on_the_same_sets():
+    members, frozen = heads((0.009, 0.005))
+    costly = [found("C", report["split"], -0.004, features_sha256="members", mates_sha256="C")
+              if report["scenario"] == "C" else report for report in members]
+    decision = pm.decide_head(costly, frozen)                       # ahead, and it fails the rule of step 2
+    assert decision["build"] == "frozen" and decision["members_ahead"] and not decision["members_meet_the_rule"]
+    with pytest.raises(ValueError, match="not scored on the same sets"):
+        pm.decide_head([dict(report, mates_sha256="other") for report in members], frozen)
+    with pytest.raises(ValueError, match="not scored on the same sets"):
+        pm.decide_head(frozen, frozen)                              # one head twice
+    with pytest.raises(ValueError, match="every scenario"):
+        pm.decide_head(members, frozen[:-1])
