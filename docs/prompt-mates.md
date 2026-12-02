@@ -23,15 +23,17 @@ passages' features?
 - **It costs no training on a GPU.** The head reads the frozen Qwen3-8B-Base features that
   the submission already computes for every official and test passage.
 
-**Status.** Step 1 is done, and its [rule](#step-1-the-ceiling-with-true-mates) is met.
-With a true mate for every passage, the 0.653 system goes from 0.6739 to **0.6849** with
-prompts held out (+1.11 points, 95% interval +0.40 to +1.81) and from 0.6709 to **0.6797**
-with subject areas held out (+0.88, interval +0.18 to +1.58). See the
-[result](#step-1-result-december-1-2026). That is a ceiling: in the test the mates must be
-found by text, and some passages have none. [Step 2](#step-2-mates-found-by-text-and-passages-without-one)
-measures that. It is [prepared](#step-2-prepared-december-1-2026) and not run: the
-distractors' features need one private GPU notebook of about 0.3 hours, which is built and
-not pushed.
+**Status.** The [rule for building](#step-2-mates-found-by-text-and-passages-without-one)
+the head into a submission is **not met**, so it is not built.
+- **Step 1, with a true mate for every passage:** 0.6739 to 0.6849 with prompts held out
+  (+1.11 points, 95% interval +0.40 to +1.81) and 0.6709 to 0.6797 with subject areas held
+  out (+0.88, interval +0.18 to +1.58). See the [result](#step-1-result-december-1-2026).
+- **Step 2, with mates found by text:** +0.66 and +0.43 points when every passage has a
+  mate in the test, about level when 44% do, and −0.30 and −0.60 when 22% do. The rule
+  allows a loss of 0.2. See the [result](#step-2-result-december-2-2026).
+- **What costs:** a passage without a mate that is given one anyway. Keeping a mate only
+  when it is clearly the nearest text removes most of that loss. That variant was reported
+  and decided nothing.
 
 **Reference:** the 0.653 system (59223283): 0.6739 with prompts held out, 0.6709 with
 subject areas held out.
@@ -301,3 +303,77 @@ from 82 passages (Qwen3.8 Max) to 946 (Gemini 3.8 Flash). The list is
   for the distractors' features (features of random official passages). It gave +0.65
   points. That is not the result: 1.3% of the mates in that scenario are distractors, and
   scenarios B and C lean on them far more.
+
+## Step 2 result (December 2, 2026)
+
+**The GPU notebook** `daichongwei06/name-that-llm-prompt-mate-features` (version 1, private,
+Internet off) was pushed at 02:32 UTC on the owner's go, started at once and ran 19
+minutes on two T4s. Its output is in `artifacts/prompt-mates/run/`.
+
+| Check | Result |
+| --- | --- |
+| Passages extracted | 5,600, in two halves of 2,800; none truncated |
+| Time | 890 and 897 seconds for the halves: 0.32 s per passage, against 0.19 for the official passages |
+| The first 16 official passages, extracted again | Equal to the cached features (largest difference 0.0) |
+| Recipe | The model revision and feature options of the official features |
+
+- **The extraction took 15 minutes; the estimate was 9.** Why a passage took longer than
+  in the official extraction was not looked into. The run used about 0.3 hours of GPU
+  quota, as planned.
+
+**The comparison.** Each fold keeps its setting of step 1. Balanced accuracy is averaged
+over the 10 rounds; changes are in points, with 95% paired prompt-bootstrap intervals. The
+reports are `artifacts/prompt-mates/found-*.json`.
+
+| Scenario | Official passages with a mate | Prompts held out | Subject areas held out |
+| --- | ---: | ---: | ---: |
+| Reference: the 0.653 system | | 0.6739 | 0.6709 |
+| A: mates found by text | 100% | 0.6805, **+0.66** (+0.03 to +1.29) | 0.6752, **+0.43** (−0.15 to +1.00) |
+| B: mates found by text | 44% | 0.6746, +0.07 (−0.36 to +0.51) | 0.6702, −0.07 (−0.55 to +0.42) |
+| C: mates found by text | 22% | 0.6709, **−0.30** (−0.75 to +0.14) | 0.6648, **−0.60** (−1.11 to −0.10) |
+
+| Condition of the rule | Result |
+| --- | --- |
+| A: above the reference on both splits | Yes: +0.66 and +0.43 |
+| A: on one split by +0.5 or more, with the interval above zero | Yes, with prompts held out |
+| B: not below the reference by more than 0.2 points | Yes: +0.07 and −0.07 |
+| C: not below the reference by more than 0.2 points | **No: −0.30 and −0.60** |
+| **The rule for building** | **Not met** |
+
+- **With a mate for every passage, about half of the ceiling is kept:** +0.66 of the
+  +1.11 of step 1 with prompts held out, and +0.43 of +0.88 with subject areas held out.
+- **When four passages in five are single, the head costs.** With subject areas held out
+  the whole interval is below zero.
+
+**Also reported, deciding nothing.** The same sets with their true mates, and with a found
+mate kept only when it is nearer than the second neighbour by 0.02:
+
+| Scenario | True mates: prompts, subject areas | Margin of 0.02: prompts, subject areas |
+| --- | ---: | ---: |
+| A | +0.86, +0.56 | +0.66, +0.41 |
+| B | +0.41, +0.43 | +0.21, +0.19 |
+| C | +0.14, +0.04 | −0.06, −0.14 |
+
+| Mates in scenario C | No threshold | Margin of 0.02 |
+| --- | ---: | ---: |
+| True mate found | 81% | 70% |
+| Given a wrong mate | 4.3% | 0.8% |
+| Single passages given a mate | 26% | 8% |
+
+- **The loss comes from wrong mates.** With true mates no scenario is below the reference.
+  Without a threshold, a quarter of the single passages are read against a passage of
+  another prompt.
+- **The margin removes most of the loss and keeps the gain of scenario A.** It would have
+  met the rule. It was not the candidate, and choosing it now, on the sets that showed it,
+  is not a test of it.
+- **Even with true mates the gain is small when few passages have one:** +0.14 and +0.04
+  points in scenario C.
+- **The true mates of scenario A give less here than in step 1** (+0.86 against +1.11 with
+  prompts held out). The pairings differ: 10 here, 20 there.
+
+**Not established:**
+- **How many test passages have a mate.** The head is worth about +0.5 points if all do
+  and nothing if few do.
+- **Whether a stronger head changes this.** The head reads frozen features and names 38%
+  of the passages alone. The public head that gained more reads the features of trained
+  adapters.
