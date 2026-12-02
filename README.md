@@ -65,5 +65,6 @@ The largest leaderboard gain came from pretraining on the public Open Pool (**+1
 | Gemini versions | [DeBERTa](docs/gemini-deberta.md), [CPU specialist](docs/cpu-gemini-specialist.md), [writing markers](docs/gemini-marker-study.md), [binary scoring](docs/gemini-binary-scoring.md) |
 | Claude, GLM, and GPT | [Fable and GLM error analysis](docs/fable-glm-errors.md), [GPT specialist](docs/gpt-specialist.md), [grammar features](docs/grammar-block.md), [DeTeCtive embeddings](docs/detective-gpt.md), [READER fingerprints](docs/reader-gpt.md) |
 | External data | [Data audit](docs/external-data.md), [matched GLM prompts](docs/glm-pair.md), [matched prompts with Qwen and StyleDistance](docs/glm-pair-qwen.md) |
+| Test passages of one prompt | [Head on pairs of passages](docs/prompt-mates.md) |
 
 </details>

@@ -23,17 +23,22 @@ passages' features?
 - **It costs no training on a GPU.** The head reads the frozen Qwen3-8B-Base features that
   the submission already computes for every official and test passage.
 
-**Status.** The [rule for building](#step-2-mates-found-by-text-and-passages-without-one)
-the head into a submission is **not met**, so it is not built.
+**Status.** The head qualifies for a submission in one form, and is not built yet.
 - **Step 1, with a true mate for every passage:** 0.6739 to 0.6849 with prompts held out
   (+1.11 points, 95% interval +0.40 to +1.81) and 0.6709 to 0.6797 with subject areas held
   out (+0.88, interval +0.18 to +1.58). See the [result](#step-1-result-december-1-2026).
-- **Step 2, with mates found by text:** +0.66 and +0.43 points when every passage has a
-  mate in the test, about level when 44% do, and −0.30 and −0.60 when 22% do. The rule
-  allows a loss of 0.2. See the [result](#step-2-result-december-2-2026).
-- **What costs:** a passage without a mate that is given one anyway. Keeping a mate only
-  when it is clearly the nearest text removes most of that loss. That variant was reported
-  and decided nothing.
+- **Step 2, with every mate that text finds:** the
+  [rule for building](#step-2-mates-found-by-text-and-passages-without-one) is **not met**.
+  The head adds +0.66 and +0.43 points when every passage has a mate in the test, is about
+  level when 44% do, and loses 0.30 and 0.60 when 22% do. The rule allows a loss of 0.2.
+  See the [result](#step-2-result-december-2-2026).
+- **Step 3, with a mate kept only when it is clearly the nearest text, on new sets:** the
+  same rule is **met**: +0.69 and +0.46 points when every passage has a mate, +0.12 and
+  +0.13 when 44% do, +0.03 and −0.06 when 22% do. See the
+  [result](#step-3-result-december-2-2026).
+- **What it is worth depends on the test,** which is not known: about half a point if most
+  test passages share a prompt with another one, and nothing if few do. Building it needs
+  a private run of the submission notebook (about 2.7 GPU hours), which the owner decides.
 
 **Reference:** the 0.653 system (59223283): 0.6739 with prompts held out, 0.6709 with
 subject areas held out.
@@ -411,3 +416,66 @@ for S in A B C; do PYTHONPATH=src .venv/bin/python -m ntl.prompt_mates mates --t
 # Then `found` as in step 2, with --pairing margin, --mates artifacts/prompt-mates/margin/mates-$S.npz
 #   and --output-dir artifacts/prompt-mates/margin, and `decide-found` on its six reports.
 ```
+
+## Step 3 result (December 2, 2026)
+
+The sets were drawn again with seed 2027 and the six comparisons ran on this machine's
+CPU. The reports are in `artifacts/prompt-mates/margin/`. Changes are in points, with 95%
+paired prompt-bootstrap intervals over the 10 rounds.
+
+| Scenario | Official passages with a mate | Prompts held out | Subject areas held out |
+| --- | ---: | ---: | ---: |
+| Reference: the 0.653 system | | 0.6739 | 0.6709 |
+| A: mates kept at the margin | 100% | 0.6808, **+0.69** (+0.13 to +1.26) | 0.6755, **+0.46** (−0.05 to +0.97) |
+| B: mates kept at the margin | 44% | 0.6750, +0.12 (−0.23 to +0.47) | 0.6722, +0.13 (−0.21 to +0.47) |
+| C: mates kept at the margin | 22% | 0.6741, +0.03 (−0.23 to +0.28) | 0.6703, −0.06 (−0.37 to +0.25) |
+
+| Condition of the rule | Result |
+| --- | --- |
+| A: above the reference on both splits | Yes: +0.69 and +0.46 |
+| A: on one split by +0.5 or more, with the interval above zero | Yes, with prompts held out |
+| B: not below the reference by more than 0.2 points | Yes: +0.12 and +0.13 |
+| C: not below the reference by more than 0.2 points | Yes: +0.03 and −0.06 |
+| **The rule for building** | **Met** |
+
+**The two pairings on the same new sets** (prompts held out, then subject areas held out):
+
+| Scenario | Every mutual nearest neighbour (step 2's candidate) | Kept at the margin | True mates |
+| --- | ---: | ---: | ---: |
+| A | +0.79, +0.52 | +0.69, +0.46 | +0.89, +0.65 |
+| B | +0.11, −0.15 | +0.12, +0.13 | +0.26, +0.27 |
+| C | −0.15, −0.47 | +0.03, −0.06 | +0.25, +0.23 |
+
+| Mates on the new sets, scenario C | Every mutual nearest neighbour | Kept at the margin |
+| --- | ---: | ---: |
+| True mate found | 80% | 69% |
+| Given a wrong mate | 4.7% | 1.0% |
+| Single passages given a mate | 26% | 8% |
+
+- **The new sets repeat step 2.** Without the margin, scenario C is again below the
+  reference on both splits (−0.47 with subject areas held out; it was −0.60). With it, no
+  scenario is more than 0.06 points below.
+- **The margin gives up a tenth of a point when every passage has a mate** (+0.69 against
+  +0.79) and keeps the head from costing when few do.
+- **The gain is clear in one cell only:** scenario A with prompts held out. With subject
+  areas held out its interval starts at −0.05, and in scenarios B and C every interval
+  includes zero.
+
+**What the head is worth, by how many test passages have a mate:** about +0.5 to +0.7
+points if all do, about +0.1 if under half do, and nothing if one in five does.
+
+**The recipe, if it is built:** weight ¼ and `C` = 0.1 (step 1), 256 directions, the head
+fit on every official passage, mates by mutual nearest TF-IDF neighbour kept at a margin
+of 0.02. The submission notebook would also have to keep the test passages' frozen
+features, which it computes today and does not save.
+
+**Not established:**
+- **How many test passages have a mate.** Public notes suggest many do; this project has
+  no measurement of it.
+- **That the margin is right for the test.** It was chosen on these official passages, and
+  the test's prompts may be closer to one another than the pool's are.
+- **That a public score can show the gain.** At most +0.7 points is within what one public
+  score varies by (up to 1.2).
+- **Whether a head on the adapters' features gives more.** The public head that gained
+  more reads trained adapters; this one reads frozen features and names 38% of the
+  passages alone.
