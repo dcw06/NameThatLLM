@@ -10,7 +10,9 @@ computation at weight 0, which is the submitted system.
 Step 1, `ceiling`, gives every passage a true mate: each prompt's passages in random pairs.
 Step 2, `found`, puts the official passages into simulated test sets among Open Pool passages
 of other prompts, finds each passage's mate from the texts of its set, and leaves some
-passages without one. Each fold keeps the setting it took in step 1.
+passages without one. Each fold keeps the setting it took in step 1. Step 3 is step 2 on
+other sets with the pairing `margin`, which keeps a found mate only when it is clearly the
+nearest text.
 """
 
 from __future__ import annotations
@@ -52,8 +54,9 @@ ROUNDS = 10
 DISTRACTOR_PAIRS, DISTRACTOR_SINGLES = 2000, 1600
 NEAR = 0.3
 POOL_COLUMNS = ("id", "text", "model", "prompt_canon", "max_sim_train_prompt", "max_cos_train")
-# Reported only: a mate must be nearer than the second neighbour by this much.
+# The pairing `margin`: a mate is kept when it is nearer than the second neighbour by this much.
 MARGIN = 0.02
+PAIRINGS_BY_TEXT = ("nearest", "margin")
 # Scenarios B and C: the candidate may be below the reference by at most this much.
 TOLERANCE = 0.002
 # The same passages extracted again must give the cached features to within this.
@@ -406,16 +409,20 @@ def weighted_head(heads: list[FoldHead], mates: np.ndarray) -> np.ndarray:
 
 def compare_found(official: pd.DataFrame, folds: np.ndarray, system: np.ndarray, member_log: np.ndarray,
                   features: np.ndarray, extra: np.ndarray, mates: dict[str, np.ndarray], settings: list[tuple], *,
-                  glm_weight: float, select: tuple[str, ...], cover: float, components: int = COMPONENTS,
-                  samples: int = 10000, seed: int = 2026) -> dict:
+                  glm_weight: float, select: tuple[str, ...], cover: float, pairing: str = "nearest",
+                  components: int = COMPONENTS, samples: int = 10000, seed: int = 2026) -> dict:
     """The submitted system and the candidate on the simulated test sets of `simulate`, each
-    fold at its setting of step 1. Next to the candidate, which uses the mates found by text:
-    the same sets with their true mates, and with a found mate kept only at `MARGIN`."""
+    fold at its setting of step 1. The candidate uses the mates found by text under `pairing`:
+    every mutual nearest neighbour, or only one that is nearer than the second neighbour by
+    `MARGIN`. Next to it: both pairings, and the same sets with their true mates."""
+    if pairing not in PAIRINGS_BY_TEXT:
+        raise ValueError(f"The pairing is one of {PAIRINGS_BY_TEXT}")
     truth, prompts = targets_of(official), official["prompt_id"].to_numpy()
     stage = {"glm_weight": glm_weight, "select": select, "cover": cover}
     heads = fold_heads(features, extra, truth, prompts, folds, settings, components)
     true, found = mates["true"], mates["found"]
-    variants = {"candidate": found, "true_mates": true, "margin": np.where(mates["margin"], found, NO_MATE)}
+    by_text = {"nearest": found, "margin": np.where(mates["margin"], found, NO_MATE)}
+    variants = {"candidate": by_text[pairing], "true_mates": true, **by_text}
     labels = {"reference": np.stack([staged_labels(system, member_log, folds, **stage)] * len(found))}
     for name, chosen in variants.items():
         labels[name] = np.stack([staged_labels(with_head(system, weighted_head(heads, one), 1.0), member_log, folds,
@@ -429,8 +436,8 @@ def compare_found(official: pd.DataFrame, folds: np.ndarray, system: np.ndarray,
                 "single_given_a_mate": float(given[~has].mean()) if (~has).any() else None}
 
     return {"rows": len(truth), "rounds": len(found), "have_a_mate": float(has.mean()), "components": components,
-            "settings_by_fold": [name_of(option) for option in settings],
-            "mates": {name: shares(variants[name]) for name in ("candidate", "margin")},
+            "settings_by_fold": [name_of(option) for option in settings], "pairing": pairing,
+            "mates": {name: shares(variants[name]) for name in ("candidate", *by_text)},
             "glm_weight": glm_weight, "cover": cover, "select": list(select),
             "systems": {name: {"balanced_accuracy": mean_accuracy(truth, predicted),
                                "by_fold": [mean_accuracy(truth, predicted, folds == fold) for fold in sorted(set(folds))]}
@@ -449,7 +456,7 @@ def decide_found(reports: list[dict]) -> dict:
     seen = [(report["scenario"], report["split"]) for report in reports]
     if len(splits) < 2 or sorted(seen) != sorted((scenario, split) for scenario in SCENARIOS for split in splits):
         raise ValueError("The rule needs one report for every scenario on each of two or more splits")
-    for key in ("kind", "pair_recipe_sha256", "features_sha256", "distractor_ids_sha256", "rounds"):
+    for key in ("kind", "pairing", "sets_seed", "pair_recipe_sha256", "features_sha256", "distractor_ids_sha256", "rounds"):
         if any(report[key] != reports[0][key] for report in reports):
             raise ValueError(f"The reports differ in {key}: they are not of one candidate")
     by_scenario = {scenario: {} for scenario in SCENARIOS}
@@ -632,15 +639,17 @@ def _found(args: argparse.Namespace) -> int:
         raise ValueError("The simulated sets are of other distractors or other official passages")
     report = compare_found(official, folds, system, member_log, features, extra,
                            {key: archive[key] for key in ("true", "found", "margin")},
-                           [setting_of(name) for name in ceiling["option_by_fold"]], seed=args.seed, **stage)
+                           [setting_of(name) for name in ceiling["option_by_fold"]], pairing=args.pairing,
+                           seed=args.seed, **stage)
     report.update(kind="found", scenario=recorded["scenario"], split=args.split, seed=args.seed,
+                  sets_seed=recorded["seed"],
                   set_size=recorded["set_size"], distractor_ids_sha256=manifest["ids_sha256"],
                   ceiling_sha256=sha256_file(args.ceiling), mates_sha256=sha256_file(args.mates),
                   distractor_features_sha256=[sha256_file(path) for path in args.distractor_features],
                   extracted_again=again, **pins)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     _json(args.output_dir / f"found-{recorded['scenario']}-{args.split}.json", report)
-    print(json.dumps({key: report[key] for key in ("scenario", "split", "have_a_mate", "mates", "settings_by_fold",
+    print(json.dumps({key: report[key] for key in ("scenario", "split", "pairing", "have_a_mate", "mates", "settings_by_fold",
                                                    "extracted_again", "comparisons")}, indent=2))
     print(json.dumps({name: entry["balanced_accuracy"] for name, entry in report["systems"].items()}))
     return 0
@@ -715,6 +724,8 @@ def main(argv: list[str] | None = None) -> int:
     found.add_argument("--extracted-again", type=Path, required=True,
                        help="the GPU notebook's archive of official passages extracted again")
     found.add_argument("--mates", type=Path, required=True, help="the .npz of `mates` for the scenario")
+    found.add_argument("--pairing", choices=PAIRINGS_BY_TEXT, default="nearest",
+                       help="which mates found by text the candidate keeps")
     found.set_defaults(run=_found)
     build = commands.add_parser("decide-found", help="the rule for building the head into a submission")
     build.add_argument("--reports", type=Path, nargs="+", required=True, help="found-SCENARIO-SPLIT.json of `found`")

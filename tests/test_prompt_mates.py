@@ -284,8 +284,18 @@ def test_found_mates_are_scored_next_to_the_true_ones_and_a_wrong_mate_costs():
     right = pm.compare_found(*arguments, {"true": true, "found": true, "margin": np.zeros_like(true, dtype=bool)},
                              settings, components=20, samples=200, **STAGE)
     assert right["mates"]["candidate"] == {"true_mate_found": 1.0, "given_a_wrong_mate": 0.0, "single_given_a_mate": None}
-    assert right["systems"]["candidate"] == right["systems"]["true_mates"]
+    assert right["systems"]["candidate"] == right["systems"]["true_mates"] == right["systems"]["nearest"]
     assert right["systems"]["margin"] == right["systems"]["reference"]         # no mate is kept
+    assert right["pairing"] == "nearest" and set(right["mates"]) == {"candidate", "nearest", "margin"}
+    # The other pairing makes the mates kept at the margin the candidate: here, none.
+    kept = pm.compare_found(*arguments, {"true": true, "found": true, "margin": np.zeros_like(true, dtype=bool)},
+                            settings, pairing="margin", components=20, samples=200, **STAGE)
+    assert kept["pairing"] == "margin" and kept["systems"]["candidate"] == kept["systems"]["reference"]
+    assert kept["systems"]["nearest"] == right["systems"]["candidate"]
+    assert kept["comparisons"]["candidate_minus_reference"]["balanced_accuracy_delta"] == 0.0
+    with pytest.raises(ValueError, match="pairing is one of"):
+        pm.compare_found(*arguments, {"true": true, "found": true, "margin": np.ones_like(true, dtype=bool)},
+                         settings, pairing="threshold", components=20, samples=200, **STAGE)
     assert right["comparisons"]["candidate_minus_reference"]["balanced_accuracy_delta"] > 0.3
     assert right["settings_by_fold"] == ["weight=0.5,c=0.1"] * 5 and right["rounds"] == 2 and right["have_a_mate"] == 1.0
     # Every passage given a passage of another prompt: the head no longer helps.
@@ -300,8 +310,8 @@ def test_found_mates_are_scored_next_to_the_true_ones_and_a_wrong_mate_costs():
 
 def found(scenario, split, delta, low=None, **changes):
     low = delta - 0.004 if low is None else low
-    return {"kind": "found", "scenario": scenario, "split": split, "pair_recipe_sha256": "p", "features_sha256": "f",
-            "distractor_ids_sha256": "d", "rounds": 10,
+    return {"kind": "found", "scenario": scenario, "split": split, "pairing": "nearest", "sets_seed": 2026,
+            "pair_recipe_sha256": "p", "features_sha256": "f", "distractor_ids_sha256": "d", "rounds": 10,
             "systems": {"reference": {"balanced_accuracy": 0.67}, "candidate": {"balanced_accuracy": 0.67 + delta}},
             "comparisons": {"candidate_minus_reference": {"balanced_accuracy_delta": delta,
                                                           "delta_95_interval": [low, delta + 0.004]}}, **changes}
@@ -340,3 +350,7 @@ def test_the_building_rule_needs_every_scenario_on_every_split_of_one_candidate(
     assert not pm.decide_found(unclear)["met"]                     # the interval must lie above zero
     with pytest.raises(ValueError, match="differ in distractor_ids_sha256"):
         pm.decide_found(complete[:-1] + [found("C", "topics8", 0.0, distractor_ids_sha256="e")])
+    with pytest.raises(ValueError, match="differ in pairing"):      # reports of two candidates
+        pm.decide_found(complete[:-1] + [found("C", "topics8", 0.0, pairing="margin")])
+    with pytest.raises(ValueError, match="differ in sets_seed"):         # reports on two draws of the sets
+        pm.decide_found(complete[:-1] + [found("C", "topics8", 0.0, sets_seed=2027)])

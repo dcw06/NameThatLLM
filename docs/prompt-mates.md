@@ -377,3 +377,37 @@ mate kept only when it is nearer than the second neighbour by 0.02:
 - **Whether a stronger head changes this.** The head reads frozen features and names 38%
   of the passages alone. The public head that gained more reads the features of trained
   adapters.
+
+## Step 3: the margin, on new sets
+
+Fixed on December 2, 2026, after step 2 and before any step-3 score.
+
+**Question.** Does the head meet the rule of step 2 when a found mate is kept only if it
+is nearer than the passage's second neighbour by 0.02?
+
+**Why a new step.** In step 2 this pairing kept the gain of scenario A and lost little in
+scenario C. It was picked out after those scores were seen, so they do not test it.
+
+| Part | Step 3 |
+| --- | --- |
+| Pairing | Mutual nearest neighbours, kept at a margin of 0.02: the value reported in step 2, not tuned |
+| Simulated sets | Built again with seed 2027: other pairs, other sets, other draws from the 5,600 distractors |
+| Rule | The rule of step 2, unchanged |
+| GPU | None: the distractors' features exist |
+
+**What stays the same, and so is not tested again:** the official passages, each fold's
+head and setting, and the distractor passages. New sets guard against a result that
+belongs to the sets of step 2. They do not make the choice of the margin independent of
+the passages it was seen on.
+
+**If the rule is met,** the head with this pairing is the one to build when a submission
+notebook is next built. A private run of that notebook costs about 2.7 GPU hours, so the
+owner decides when.
+
+```sh
+for S in A B C; do PYTHONPATH=src .venv/bin/python -m ntl.prompt_mates mates --train data/raw/train.csv \
+  --distractors artifacts/prompt-mates/distractors.csv --scenario $S --seed 2027 \
+  --output artifacts/prompt-mates/margin/mates-$S.npz; done
+# Then `found` as in step 2, with --pairing margin, --mates artifacts/prompt-mates/margin/mates-$S.npz
+#   and --output-dir artifacts/prompt-mates/margin, and `decide-found` on its six reports.
+```
