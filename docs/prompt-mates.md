@@ -23,22 +23,21 @@ passages' features?
 - **It costs no training on a GPU.** The head reads the frozen Qwen3-8B-Base features that
   the submission already computes for every official and test passage.
 
-**Status.** The head qualifies for a submission in one form, and is not built yet.
-- **Step 1, with a true mate for every passage:** 0.6739 to 0.6849 with prompts held out
-  (+1.11 points, 95% interval +0.40 to +1.81) and 0.6709 to 0.6797 with subject areas held
-  out (+0.88, interval +0.18 to +1.58). See the [result](#step-1-result-december-1-2026).
-- **Step 2, with every mate that text finds:** the
-  [rule for building](#step-2-mates-found-by-text-and-passages-without-one) is **not met**.
-  The head adds +0.66 and +0.43 points when every passage has a mate in the test, is about
-  level when 44% do, and loses 0.30 and 0.60 when 22% do. The rule allows a loss of 0.2.
-  See the [result](#step-2-result-december-2-2026).
-- **Step 3, with a mate kept only when it is clearly the nearest text, on new sets:** the
-  same rule is **met**: +0.69 and +0.46 points when every passage has a mate, +0.12 and
-  +0.13 when 44% do, +0.03 and −0.06 when 22% do. See the
-  [result](#step-3-result-december-2-2026).
-- **What it is worth depends on the test,** which is not known: about half a point if most
-  test passages share a prompt with another one, and nothing if few do. Building it needs
-  a private run of the submission notebook (about 2.7 GPU hours), which the owner decides.
+**Status.** The head is built into a submission notebook, which has not run yet.
+- **Which head:** the one that reads the two pool-pretrained members' features, with a
+  mate kept only when it is clearly the nearest text. [Step 4](#step-4-result-december-2-2026)
+  chose it over the head on frozen features.
+- **What it adds offline, by how many test passages have a mate** (prompts held out, then
+  subject areas held out): +1.13 and +0.98 points when all do, +0.26 and +0.35 when 44% do,
+  +0.04 and +0.20 when 22% do. How many do in the test is not known.
+- **The notebook** `daichongwei06/name-that-llm-mates-submission` is in
+  `artifacts/mates_submission/`. Its private run (about 3.4 GPU hours) is the next step; see
+  [the notebook](#submission-notebook).
+- **Earlier steps:** with a true mate for every passage the frozen-feature head adds +1.11
+  and +0.88 points ([step 1](#step-1-result-december-1-2026)). With every mate that text
+  finds, it loses 0.30 and 0.60 points when few passages have one, and its rule is not met
+  ([step 2](#step-2-result-december-2-2026)). Kept at a margin, on new sets, it meets the
+  rule ([step 3](#step-3-result-december-2-2026)).
 
 **Reference:** the 0.653 system (59223283): 0.6739 with prompts held out, 0.6709 with
 subject areas held out.
@@ -533,3 +532,163 @@ limit of the submission notebook.
 
 **Also reported, deciding nothing:** each head alone, the candidate with the true mates of
 the same sets, and the candidate at every setting on all rows.
+
+## Step 4 result (December 2, 2026)
+
+**The GPU notebook** `daichongwei06/name-that-llm-prompt-mate-members` (version 1, private,
+Internet off) was pushed at 03:47 UTC, started at once and ran 27 minutes on two T4s, one
+member per GPU: about 0.45 GPU hours. Its output is in
+`artifacts/prompt-mates/members/run/`.
+
+| Member | Checkpoint | Load | 8,299 passages | Top label as its own run recorded |
+| --- | --- | ---: | ---: | ---: |
+| Qwen3-8B-Base | `checkpoint-006380` | 48 s | 903 s (0.11 s each) | 99.93% of the official passages |
+| Mistral-7B-v0.3 | `checkpoint-006819` | 51 s | 1,351 s (0.16 s each) | 100% |
+
+- **Both checkpoints pass the check** (limit 97%). The mean difference in probability is
+  0.00002 for both.
+- **Each archive holds 32,768 values per passage** in float16, 545 MB.
+
+**Settings, with a true mate for every passage** (20 pairings, as in step 1):
+
+| System | Prompts held out | Subject areas held out |
+| --- | ---: | ---: |
+| Reference: the 0.653 system | 0.6739 | 0.6709 |
+| With the head on frozen features (step 1) | 0.6849, +1.11 | 0.6797, +0.88 |
+| **With the head on the members' features** | **0.6929, +1.91** (+1.14 to +2.67) | **0.6846, +1.37** (+0.70 to +2.04) |
+| The members' head alone | 0.497 (frozen: 0.384) | 0.490 (frozen: 0.377) |
+| Setting by fold | weight ¼, `C` 0.1 in all five | weight ¼, `C` 0.1 in all five |
+
+**Found mates kept at the margin, on sets drawn with seed 2028.** Both heads on the same
+sets, each fold at its own setting. Changes in points, with 95% intervals:
+
+| Scenario | Passages with a mate | Members' head: prompts, subject areas | Frozen-feature head: prompts, subject areas |
+| --- | ---: | ---: | ---: |
+| A | 100% | **+1.13** (+0.46 to +1.80), **+0.98** (+0.40 to +1.56) | +0.90 (+0.33 to +1.44), +0.50 (−0.02 to +1.03) |
+| B | 44% | +0.26 (−0.10 to +0.62), +0.35 (−0.02 to +0.74) | +0.01, +0.07 |
+| C | 22% | +0.04 (−0.26 to +0.35), +0.20 (−0.11 to +0.51) | −0.18, −0.10 |
+
+| Condition of the rule | Result |
+| --- | --- |
+| The members' head meets the rule of step 2 | Yes: A is +1.13 and +0.98 with both intervals above zero; B and C are above the reference |
+| In scenario A it is above the frozen-feature head on both splits | Yes: by 0.23 and 0.47 points |
+| By 0.2 points or more on one | Yes, on both |
+| **The head that is built** | **The members' head** |
+
+- **The members' head is above the reference in all six cells.** The frozen-feature head
+  is below it in scenario C on these sets.
+- **With true mates in the same sets the members' head adds +1.70 and +1.34 points** in
+  scenario A. Found by text, the mates keep two thirds of that or more.
+- **Outside scenario A every interval includes zero.** With few mates the gain is small,
+  and it is not shown to be more than nothing.
+
+**The frozen-feature head over three draws of the sets** (kept at the margin; prompts
+held out, then subject areas held out). A draw moves a cell by about 0.2 points:
+
+| Scenario | Seed 2026 (reported in step 2) | Seed 2027 (step 3) | Seed 2028 (this step) |
+| --- | ---: | ---: | ---: |
+| A | +0.66, +0.41 | +0.69, +0.46 | +0.90, +0.50 |
+| B | +0.21, +0.19 | +0.12, +0.13 | +0.01, +0.07 |
+| C | −0.06, −0.14 | +0.03, −0.06 | −0.18, −0.10 |
+
+**Not established:**
+- **How many test passages have a mate.** The gain is about a point if all do and close to
+  nothing if one in five does.
+- **That the margin of 0.02 suits the test.** It was chosen on these official passages
+  among pool passages; the test's prompts may lie closer to one another.
+- **The members' head on other draws of the sets.** It was scored on one draw.
+
+## Submission notebook
+
+**The recipe** is `artifacts/prompt-mates/head-recipe.json`, frozen by
+`ntl.prompt_mates freeze-head` from step 4's decision. It names the pair recipe, the mix
+recipe and the GLM recipe of the 0.653 system by hash, and the builder refuses any other.
+
+| Part | Value |
+| --- | --- |
+| Features | What each member's classification layer reads at the end of stage 1 (`checkpoint-006380`, `checkpoint-006819`), side by side |
+| Head | 256 directions, logistic regression with `C` = 0.1, fit on every official passage |
+| Weight | ¼: the best on all rows with prompts held out, and every fold's choice on both splits |
+| Mates | Mutual nearest TF-IDF neighbours in the test, kept at a margin of 0.02. A copy of the same text is not a mate |
+
+**The notebook is the one of submission 59223283 with the head added.** Four of its
+sixteen cells differ: the embedded source, the recipes, the GLM stage's cell and the
+closing note.
+
+| Step in a run | What is added |
+| --- | --- |
+| After the mix, before the GLM stage | Each member's stage-1 checkpoint reads the official passages and then the test file (`ntl.mate_features`). Both checkpoints were already attached, for the scoring-path checks |
+| Then | `ntl.mate_head` fits the head, finds the mates and writes the head's scores for the test |
+| GLM stage | Adds those scores to the log of the mix, then selects and scores its passages as before |
+
+**Checks in the visible run.** Each stops the notebook. The earlier ones are unchanged.
+
+| Check | Limit |
+| --- | --- |
+| The head knows the official passages it was fit on, each read against a true mate | Balanced accuracy at least 0.597: its held-out 0.497 plus 10 points. At the freeze it was 0.680 |
+| In the rehearsal of 4,000 copies, a passage's found mate is of its own prompt | At least 90% of the mates, when 50 or more are found |
+
+- **The embedded source is compressed in this notebook.** With the head's modules the plain
+  form came to 741 KB, above the largest notebook Kaggle is known to have accepted from
+  this project (738 KB). It is now 410 KB, and the cell checks the hash of what it unpacks.
+- **A test id that equals an official id does not stop the run:** the members' features
+  are told apart by their place in the file.
+
+**Dry runs on this machine:**
+- **The head's command ran on the rehearsal set the notebook builds** (4,000 copies drawn
+  with the notebook's seed), with the members' real features of the official passages: 112
+  passages got a mate, every mate was of the passage's prompt, and the fitted accuracy was
+  0.680. It took 9 seconds and 3.4 GB of memory. Copies of one text are no mates of each
+  other, so few rehearsal passages get one.
+- **Every name the notebook's cells use is defined by an earlier cell.** The cells were
+  not executed here: the models need a GPU.
+- **The GLM stage with a head's scores** is covered by a test, not by a run.
+
+**Cost, estimated from the features notebook's speeds:**
+
+| Run | Added by the head | Total |
+| --- | ---: | ---: |
+| Private (visible) run: rehearsal and three test rows | about 46 minutes | about 3.4 GPU hours |
+| Scored rerun on about 4,000 passages | about 32 minutes | about 4.5 of the 9 hours |
+
+**Not launched.** On December 2, 2026 the push of the private run from this session was
+refused by the session's permission check. The owner launches it:
+
+```sh
+kaggle kernels push -p artifacts/mates_submission          # private; about 3.4 GPU hours
+kaggle kernels output daichongwei06/name-that-llm-mates-submission -p artifacts/mates_submission/run
+```
+
+**To read in its output before a submission:** `head-rehearsal.json` (both checks passed),
+`glm-stage/rehearsal/stage.json` (`head` counts, and the GLM guards as in the earlier run),
+`fitted.json`, `reproduction.json`, `second-fitted.json`, `second-reproduction.json`, and
+`submission.parquet` with the test's ids in order.
+
+### Commands
+
+```sh
+M=artifacts/prompt-mates/members
+# Step 4: the members' features (a private GPU notebook), then the arguments of `ceiling` and
+# `found` with --member-features and --member-recorded in place of --features.
+PYTHONPATH=src .venv/bin/python scripts/prepare_prompt_mate_features.py --username daichongwei06 --source members
+kaggle kernels push -p artifacts/prompt_mate_members           # private; version 1
+PYTHONPATH=src .venv/bin/python -m ntl.prompt_mates decide-head \
+  --members $M/found-*.json --frozen $M/frozen/found-*.json --output $M/head-decision.json
+# The recipe and the notebook.
+PYTHONPATH=src .venv/bin/python -m ntl.prompt_mates freeze-head --train data/raw/train.csv \
+  --ceiling $M/ceiling-prompts.json --decision $M/head-decision.json \
+  --pair-recipe artifacts/pool-adapt2/pair-recipe.json \
+  --member-features $M/run/features/member-0.npz $M/run/features/member-1.npz \
+  --member-recorded artifacts/pool-pretrain/session-b/pool_pretrain/official-step006380.parquet \
+                    artifacts/pool-pretrain2/session-b/pool_pretrain/official-step006819.parquet \
+  --output artifacts/prompt-mates/head-recipe.json
+PYTHONPATH=src .venv/bin/python scripts/prepare_pool_submission.py --username daichongwei06 \
+  --mix-recipe artifacts/pool-adapt/mix-recipe.json --start-recipe artifacts/pool-pretrain/mix-recipe.json \
+  --glm-recipe artifacts/glm-likelihood/recipe.json \
+  --glm-payload artifacts/glm-likelihood/public/v1-payload.tar.gz \
+  --glm-costs artifacts/glm-likelihood/costs.json \
+  --pair-recipe artifacts/pool-adapt2/pair-recipe.json \
+  --head-recipe artifacts/prompt-mates/head-recipe.json \
+  --slug name-that-llm-mates-submission --title "Name That LLM mates submission" \
+  --output-dir artifacts/mates_submission
+```
