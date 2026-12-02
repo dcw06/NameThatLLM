@@ -8,6 +8,9 @@ regularization are chosen by fold, each fold from the other folds. The reference
 computation at weight 0, which is the submitted system.
 
 Step 1, `ceiling`, gives every passage a true mate: each prompt's passages in random pairs.
+Step 2, `found`, puts the official passages into simulated test sets among Open Pool passages
+of other prompts, finds each passage's mate from the texts of its set, and leaves some
+passages without one. Each fold keeps the setting it took in step 1.
 """
 
 from __future__ import annotations
@@ -19,6 +22,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import balanced_accuracy_score, recall_score
 
@@ -26,7 +30,7 @@ from . import ensemble
 from . import glm_likelihood as gl
 from .constants import LABELS
 from .data import fingerprint_frame, read_probabilities, read_train
-from .pool_pretrain import _json, sha256_file, targets_of
+from .pool_pretrain import POOL_SHA256, _json, ids_sha256, sha256_file, targets_of
 from .selection import first_best
 
 COMPONENTS = 256
@@ -39,6 +43,21 @@ MIN_GAIN = 0.005
 NO_MATE = -1
 # The reference: no head. Then by weight, then by C, so that ties keep the smaller of each.
 OPTIONS = ((0.0, None), *((weight, c) for weight in WEIGHTS[1:] for c in C_GRID))
+# Step 2. A scenario is the number of pairs among a prompt's 18 passages; the others are single.
+SCENARIOS = {"A": 9, "B": 4, "C": 2}
+SET_SIZE = 4000
+ROUNDS = 10
+# The distractors: prompts of the pool with two passages by different models, and prompts
+# with one passage. Not within this similarity of an official prompt or passage.
+DISTRACTOR_PAIRS, DISTRACTOR_SINGLES = 2000, 1600
+NEAR = 0.3
+POOL_COLUMNS = ("id", "text", "model", "prompt_canon", "max_sim_train_prompt", "max_cos_train")
+# Reported only: a mate must be nearer than the second neighbour by this much.
+MARGIN = 0.02
+# Scenarios B and C: the candidate may be below the reference by at most this much.
+TOLERANCE = 0.002
+# The same passages extracted again must give the cached features to within this.
+MAX_FEATURE_DIFFERENCE = 1e-3
 
 
 @dataclass(frozen=True)
@@ -97,9 +116,10 @@ class Head:
     intercept: np.ndarray
 
     def log_probabilities(self, projected: np.ndarray, mates: np.ndarray) -> np.ndarray:
-        """Log-probabilities in `LABELS` order for the passages that have a mate, and zeros
-        for the others, which adds nothing to a system's scores."""
-        scores, paired = np.zeros((len(projected), len(LABELS))), mates != NO_MATE
+        """Log-probabilities in `LABELS` order for the first `len(mates)` passages: those
+        that have a mate, and zeros for the others, which adds nothing to a system's scores.
+        A mate is a row of `projected`, which may hold more passages than are scored."""
+        scores, paired = np.zeros((len(mates), len(LABELS))), np.flatnonzero(mates != NO_MATE)
         values = ((projected[paired] - projected[mates[paired]]) / self.spread) @ self.coefficients.T + self.intercept
         values -= values.max(axis=1, keepdims=True)
         scores[paired] = values - np.log(np.exp(values).sum(axis=1, keepdims=True))
@@ -243,6 +263,246 @@ def decide(reports: list[dict]) -> dict:
             "clear_on_one_split": clear, "met": above and clear}
 
 
+def select_distractors(pool: pd.DataFrame, official: pd.DataFrame, *, pairs: int = DISTRACTOR_PAIRS,
+                       singles: int = DISTRACTOR_SINGLES, seed: int = 2026) -> pd.DataFrame:
+    """The pool passages that stand for other prompts in a simulated test set: `pairs` prompts
+    with two passages by different models (rows 2k and 2k + 1), then `singles` prompts with
+    one passage. A prompt is a value of `prompt_canon`. Passages near an official prompt or
+    passage, and passages shorter or longer than every official one, are not eligible."""
+    words = official["text"].str.split().str.len()
+    keep = (pool["prompt_canon"].fillna("") != "") & (pool["max_sim_train_prompt"] < NEAR) & (pool["max_cos_train"] < NEAR)
+    keep &= pool["text"].str.split().str.len().between(words.min(), words.max())
+    keep &= ~pool["text"].isin(set(official["text"]))
+    eligible = pool[keep].sort_values("id").drop_duplicates("text")
+    groups = {name: frame for name, frame in eligible.groupby("prompt_canon", sort=True)}
+    two = [name for name, frame in groups.items() if frame["model"].nunique() >= 2]
+    if len(two) < pairs or len(groups) < pairs + singles:
+        raise ValueError("The pool does not hold that many eligible prompts")
+    rng, rows = np.random.default_rng(seed), []
+    chosen = [two[index] for index in rng.choice(len(two), size=pairs, replace=False)]
+    for name in chosen:
+        frame = groups[name]
+        first = frame.iloc[int(rng.integers(len(frame)))]
+        others = frame[frame["model"] != first["model"]]
+        rows += [first, others.iloc[int(rng.integers(len(others)))]]
+    rest = sorted(set(groups) - set(chosen))
+    for index in rng.choice(len(rest), size=singles, replace=False):
+        frame = groups[rest[index]]
+        rows.append(frame.iloc[int(rng.integers(len(frame)))])
+    return pd.DataFrame(rows)[["id", "text", "model", "prompt_canon"]].reset_index(drop=True)
+
+
+def pair_prompts(distractors: pd.DataFrame) -> int:
+    """How many of the distractors' prompts have two passages. They come first, two rows each."""
+    prompts = distractors["prompt_canon"].to_numpy()
+    counts = pd.Series(prompts).value_counts()
+    pairs = int((counts == 2).sum())
+    if ((counts > 2).any() or len(prompts) != pairs + len(counts)
+            or not (prompts[0:2 * pairs:2] == prompts[1:2 * pairs:2]).all()):
+        raise ValueError("The distractors are not pairs of one prompt followed by single passages")
+    return pairs
+
+
+def deal(prompts: np.ndarray, pairs: int, rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray]:
+    """One round: each prompt's passages as `pairs` pairs and single passages, every pair and
+    every single passage of a prompt in another set. Returns each passage's set and its true
+    mate (`NO_MATE` for a single passage). A prompt with fewer passages has fewer of each."""
+    sets, mates = np.empty(len(prompts), dtype=int), np.full(len(prompts), NO_MATE)
+    for prompt in np.unique(prompts):
+        rows = rng.permutation(np.flatnonzero(prompts == prompt))
+        paired = 2 * min(pairs, len(rows) // 2)
+        mates[rows[0:paired:2]], mates[rows[1:paired:2]] = rows[1:paired:2], rows[0:paired:2]
+        order = rng.permutation(paired // 2 + len(rows) - paired)
+        sets[rows[0:paired:2]] = sets[rows[1:paired:2]] = order[:paired // 2]
+        sets[rows[paired:]] = order[paired // 2:]
+    return sets, mates
+
+
+def found_mates(texts: list[str]) -> tuple[np.ndarray, np.ndarray]:
+    """A mate for each text from the texts alone: its nearest neighbour by TF-IDF cosine
+    similarity (words and word pairs, fit on these texts) when each is the other's nearest,
+    else `NO_MATE`. Also returns how much nearer the nearest neighbour is than the second."""
+    matrix = TfidfVectorizer(ngram_range=(1, 2), sublinear_tf=True).fit_transform(texts)
+    similarity = (matrix @ matrix.T).toarray()
+    np.fill_diagonal(similarity, -1.0)
+    nearest = similarity.argmax(axis=1)
+    top = np.partition(similarity, -2, axis=1)[:, -2:]
+    mutual = nearest[nearest] == np.arange(len(texts))
+    return np.where(mutual, nearest, NO_MATE), top[:, 1] - top[:, 0]
+
+
+def simulate(official: pd.DataFrame, distractors: pd.DataFrame, pairs: int, *, rounds: int = ROUNDS,
+             size: int = SET_SIZE, seed: int = 2026) -> dict[str, np.ndarray]:
+    """Simulated test sets of `size` passages. In a round every official passage is in one
+    set, with its true mate or as a single passage, among distractors with the same share of
+    single passages. For every round and official passage (rounds x rows): `true`, its mate
+    when it has one; `found`, the mate found from the set's texts, as a row of the official
+    passages followed by the distractors; `margin`, whether that mate is nearer than the
+    second neighbour by `MARGIN`."""
+    prompts, texts, extra = official["prompt_id"].to_numpy(), official["text"].to_numpy(), distractors["text"].to_numpy()
+    count, two = len(official), pair_prompts(distractors)
+    only = np.arange(2 * two, len(distractors))
+    rng = np.random.default_rng(seed)
+    true, found = np.empty((rounds, count), dtype=int), np.empty((rounds, count), dtype=int)
+    margin = np.zeros((rounds, count), dtype=bool)
+    for index in range(rounds):
+        sets, true[index] = deal(prompts, pairs, rng)
+        for one in range(sets.max() + 1):
+            rows = np.flatnonzero(sets == one)
+            need = size - len(rows)
+            alone = int(round(need * float((true[index][rows] == NO_MATE).mean())))
+            together = (need - alone) // 2
+            if need < 0 or together > two or alone > two - together + len(only):
+                raise ValueError("There are too few distractors for a set of this size")
+            order = rng.permutation(two)
+            both = order[:together]
+            candidates = np.concatenate([2 * order[together:] + rng.integers(0, 2, size=two - together), only])
+            others = np.concatenate([2 * both, 2 * both + 1, rng.choice(candidates, size=alone, replace=False)])
+            members = np.concatenate([rows, count + others])
+            mate, gap = found_mates([*texts[rows], *extra[others]])
+            mate, gap = mate[:len(rows)], gap[:len(rows)]
+            found[index, rows] = np.where(mate == NO_MATE, NO_MATE, members[np.maximum(mate, 0)])
+            margin[index, rows] = gap >= MARGIN
+    return {"true": true, "found": found, "margin": margin}
+
+
+@dataclass(frozen=True)
+class FoldHead:
+    held: np.ndarray               # the fold's passages
+    projected: np.ndarray | None   # every official passage, then the distractors
+    head: Head | None              # None: the fold kept the reference
+    weight: float
+
+
+def setting_of(name: str) -> tuple:
+    """The option that a ceiling report names."""
+    return {name_of(option): option for option in OPTIONS}[name]
+
+
+def fold_heads(features: np.ndarray, extra: np.ndarray | None, truth: np.ndarray, prompts: np.ndarray,
+               folds: np.ndarray, settings: list[tuple], components: int = COMPONENTS) -> list[FoldHead]:
+    """Each fold's head at the fold's own setting (weight, C), fit on the other folds as in
+    step 1, with every passage a mate can be (`extra`: the distractors) projected for it."""
+    stacked, heads = features if extra is None else np.vstack([features, extra]), []
+    for fold, (weight, c) in zip(sorted(set(folds)), settings, strict=True):
+        rest = folds != fold
+        if c is None:
+            heads.append(FoldHead(~rest, None, None, 0.0))
+            continue
+        projected = fit_projection(features[rest], prompts[rest], components)(stacked)
+        pairs, labels = differences(projected[:len(truth)][rest], truth[rest], prompts[rest])
+        heads.append(FoldHead(~rest, projected, fit_head(pairs, labels, c), weight))
+    return heads
+
+
+def weighted_head(heads: list[FoldHead], mates: np.ndarray) -> np.ndarray:
+    """Each fold's head on the fold's passages, times the fold's weight."""
+    scores = np.zeros((len(mates), len(LABELS)))
+    for one in heads:
+        if one.head is not None:
+            scores[one.held] = one.weight * one.head.log_probabilities(one.projected, mates)[one.held]
+    return scores
+
+
+def compare_found(official: pd.DataFrame, folds: np.ndarray, system: np.ndarray, member_log: np.ndarray,
+                  features: np.ndarray, extra: np.ndarray, mates: dict[str, np.ndarray], settings: list[tuple], *,
+                  glm_weight: float, select: tuple[str, ...], cover: float, components: int = COMPONENTS,
+                  samples: int = 10000, seed: int = 2026) -> dict:
+    """The submitted system and the candidate on the simulated test sets of `simulate`, each
+    fold at its setting of step 1. Next to the candidate, which uses the mates found by text:
+    the same sets with their true mates, and with a found mate kept only at `MARGIN`."""
+    truth, prompts = targets_of(official), official["prompt_id"].to_numpy()
+    stage = {"glm_weight": glm_weight, "select": select, "cover": cover}
+    heads = fold_heads(features, extra, truth, prompts, folds, settings, components)
+    true, found = mates["true"], mates["found"]
+    variants = {"candidate": found, "true_mates": true, "margin": np.where(mates["margin"], found, NO_MATE)}
+    labels = {"reference": np.stack([staged_labels(system, member_log, folds, **stage)] * len(found))}
+    for name, chosen in variants.items():
+        labels[name] = np.stack([staged_labels(with_head(system, weighted_head(heads, one), 1.0), member_log, folds,
+                                               **stage) for one in chosen])
+    tiled_truth, tiled_prompts, has = np.tile(truth, len(found)), np.tile(prompts, len(found)), true != NO_MATE
+
+    def shares(chosen: np.ndarray) -> dict:
+        given = chosen != NO_MATE
+        return {"true_mate_found": float((chosen == true)[has].mean()) if has.any() else None,
+                "given_a_wrong_mate": float((given & (chosen != true))[has].mean()) if has.any() else None,
+                "single_given_a_mate": float(given[~has].mean()) if (~has).any() else None}
+
+    return {"rows": len(truth), "rounds": len(found), "have_a_mate": float(has.mean()), "components": components,
+            "settings_by_fold": [name_of(option) for option in settings],
+            "mates": {name: shares(variants[name]) for name in ("candidate", "margin")},
+            "glm_weight": glm_weight, "cover": cover, "select": list(select),
+            "systems": {name: {"balanced_accuracy": mean_accuracy(truth, predicted),
+                               "by_fold": [mean_accuracy(truth, predicted, folds == fold) for fold in sorted(set(folds))]}
+                        for name, predicted in labels.items()},
+            "comparisons": {f"{name}_minus_reference": ensemble.prompt_bootstrap(
+                tiled_truth, labels["reference"].ravel(), labels[name].ravel(), tiled_prompts, samples, seed)
+                for name in variants}}
+
+
+def decide_found(reports: list[dict]) -> dict:
+    """The rule for building the head into a submission. Scenario A, in which every passage
+    has a mate: above the reference on every split, and on one by `MIN_GAIN` or more with the
+    interval above zero. The other scenarios: not below the reference by more than
+    `TOLERANCE` on any split."""
+    splits = sorted({report["split"] for report in reports})
+    seen = [(report["scenario"], report["split"]) for report in reports]
+    if len(splits) < 2 or sorted(seen) != sorted((scenario, split) for scenario in SCENARIOS for split in splits):
+        raise ValueError("The rule needs one report for every scenario on each of two or more splits")
+    for key in ("kind", "pair_recipe_sha256", "features_sha256", "distractor_ids_sha256", "rounds"):
+        if any(report[key] != reports[0][key] for report in reports):
+            raise ValueError(f"The reports differ in {key}: they are not of one candidate")
+    by_scenario = {scenario: {} for scenario in SCENARIOS}
+    for report in reports:
+        change = report["comparisons"]["candidate_minus_reference"]
+        delta, low = change["balanced_accuracy_delta"], change["delta_95_interval"][0]
+        by_scenario[report["scenario"]][report["split"]] = {
+            "reference": report["systems"]["reference"]["balanced_accuracy"],
+            "candidate": report["systems"]["candidate"]["balanced_accuracy"], "delta": delta,
+            "delta_95_interval": change["delta_95_interval"], "above": delta > 0,
+            "clear": delta >= MIN_GAIN and low > 0, "within_tolerance": delta >= -TOLERANCE}
+    first = by_scenario["A"].values()
+    gain = all(entry["above"] for entry in first) and any(entry["clear"] for entry in first)
+    harmless = all(entry["within_tolerance"] for scenario in SCENARIOS if scenario != "A"
+                   for entry in by_scenario[scenario].values())
+    return {"kind": reports[0]["kind"], "min_gain": MIN_GAIN, "tolerance": TOLERANCE, "by_scenario": by_scenario,
+            "gain_when_every_passage_has_a_mate": gain, "within_tolerance_when_most_are_single": harmless,
+            "met": gain and harmless}
+
+
+def read_extra_features(paths: list[Path], ids: list[str], official_features: Path) -> np.ndarray:
+    """The distractors' frozen features in the order of `ids`, from the archives of the GPU
+    notebook. They must come from the recipe of the official passages' features."""
+    expected = json.loads(str(np.load(official_features, allow_pickle=False)["metadata"]))
+    parts, held = [], []
+    for path in paths:
+        archive = np.load(path, allow_pickle=False)
+        metadata = json.loads(str(archive["metadata"]))
+        if any(metadata[key] != expected[key] for key in ("model_id", "model_revision", "feature_options")):
+            raise ValueError(f"{path} was not extracted with the recipe of the official features")
+        parts.append(archive["embeddings"].astype(np.float64))
+        held += [str(value) for value in archive["ids"]]
+    if held != list(ids):
+        raise ValueError("The archives do not hold the distractors in their order")
+    features = np.vstack(parts)
+    if not np.isfinite(features).all():
+        raise ValueError("The distractors' features are not finite")
+    return features
+
+
+def extracted_again(path: Path, official: pd.DataFrame, features: np.ndarray) -> dict:
+    """Official passages that the GPU notebook extracted again, against their cached features:
+    the largest difference, in units of the cached features' standard deviation."""
+    archive = np.load(path, allow_pickle=False)
+    rows = pd.Index(official["id"].astype(str)).get_indexer([str(value) for value in archive["ids"]])
+    if len(rows) == 0 or (rows < 0).any():
+        raise ValueError("The passages extracted again are not official passages")
+    difference = float(np.abs(archive["embeddings"].astype(np.float64) - features[rows]).max() / features.std())
+    if difference > MAX_FEATURE_DIFFERENCE:
+        raise ValueError(f"The GPU notebook does not reproduce the cached features: {difference}")
+    return {"rows": len(rows), "max_difference_in_standard_deviations": difference}
+
+
 def read_features(path: Path, official: pd.DataFrame) -> np.ndarray:
     """The frozen features of the official passages, in their order."""
     archive = np.load(path, allow_pickle=False)
@@ -312,10 +572,90 @@ def _decide(args: argparse.Namespace) -> int:
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    commands = parser.add_subparsers(dest="command", required=True)
-    one = commands.add_parser("ceiling", help="step 1 on one split: every passage has a true mate")
+def read_distractors(path: Path, official: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
+    """The distractors of `distractors` and their manifest, which pins the file."""
+    manifest = json.loads(path.with_suffix(".json").read_text())
+    if manifest["file_sha256"] != sha256_file(path) or manifest["train_fingerprint"] != fingerprint_frame(official):
+        raise ValueError("The distractors are not the selected ones, or were selected for other official passages")
+    return pd.read_csv(path, dtype=str, keep_default_na=False), manifest
+
+
+def _distractors(args: argparse.Namespace) -> int:
+    official = read_train(args.train)
+    if sha256_file(args.pool) != POOL_SHA256:
+        raise ValueError("The pool file is not the audited release")
+    chosen = select_distractors(pd.read_parquet(args.pool, columns=list(POOL_COLUMNS)), official, seed=args.seed)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    chosen.to_csv(args.output, index=False)
+    manifest = {"kind": "prompt-mate-distractors", "pool_sha256": POOL_SHA256, "seed": args.seed, "rows": len(chosen),
+                "prompts_with_two_passages": pair_prompts(chosen), "ids_sha256": ids_sha256(chosen["id"]),
+                "by_model": {label: int((chosen["model"] == label).sum()) for label in LABELS},
+                "file_sha256": sha256_file(args.output), "train_fingerprint": fingerprint_frame(official)}
+    _json(args.output.with_suffix(".json"), manifest)
+    print(json.dumps(manifest, indent=2))
+    return 0
+
+
+def _mates(args: argparse.Namespace) -> int:
+    official = read_train(args.train)
+    distractors, manifest = read_distractors(args.distractors, official)
+    mates = simulate(official, distractors, SCENARIOS[args.scenario], rounds=args.rounds, size=args.size, seed=args.seed)
+    true, found, has = mates["true"], mates["found"], mates["true"] != NO_MATE
+    summary = {"scenario": args.scenario, "pairs_per_prompt": SCENARIOS[args.scenario], "rounds": args.rounds,
+               "set_size": args.size, "seed": args.seed, "sets_in_a_round": 18 - SCENARIOS[args.scenario],
+               "distractor_ids_sha256": manifest["ids_sha256"], "train_fingerprint": fingerprint_frame(official),
+               "have_a_mate": float(has.mean()), "true_mate_found": float((found == true)[has].mean()),
+               "given_a_wrong_mate": float(((found != NO_MATE) & (found != true))[has].mean()),
+               "single_given_a_mate": float((found != NO_MATE)[~has].mean()) if (~has).any() else None,
+               "mate_is_a_distractor": float((found >= len(official)).mean())}
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(args.output, metadata=np.array(json.dumps(summary)), **mates)
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
+def _found(args: argparse.Namespace) -> int:
+    official = read_train(args.train)
+    folds, system, member_log, stage = read_submitted(args, official)
+    features, ceiling = read_features(args.features, official), json.loads(args.ceiling.read_text())
+    pins = {"features_sha256": sha256_file(args.features), "pair_recipe_sha256": sha256_file(args.pair_recipe),
+            "folds_sha256": sha256_file(args.folds)}
+    if (ceiling["kind"], ceiling["split"]) != ("ceiling", args.split) or any(ceiling[key] != pins[key] for key in pins):
+        raise ValueError("The ceiling report is for another split, other features or another system")
+    distractors, manifest = read_distractors(args.distractors, official)
+    extra = read_extra_features(args.distractor_features, distractors["id"].tolist(), args.features)
+    again = extracted_again(args.extracted_again, official, features)
+    archive = np.load(args.mates, allow_pickle=False)
+    recorded = json.loads(str(archive["metadata"]))
+    if (recorded["distractor_ids_sha256"] != manifest["ids_sha256"]
+            or recorded["train_fingerprint"] != fingerprint_frame(official)):
+        raise ValueError("The simulated sets are of other distractors or other official passages")
+    report = compare_found(official, folds, system, member_log, features, extra,
+                           {key: archive[key] for key in ("true", "found", "margin")},
+                           [setting_of(name) for name in ceiling["option_by_fold"]], seed=args.seed, **stage)
+    report.update(kind="found", scenario=recorded["scenario"], split=args.split, seed=args.seed,
+                  set_size=recorded["set_size"], distractor_ids_sha256=manifest["ids_sha256"],
+                  ceiling_sha256=sha256_file(args.ceiling), mates_sha256=sha256_file(args.mates),
+                  distractor_features_sha256=[sha256_file(path) for path in args.distractor_features],
+                  extracted_again=again, **pins)
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    _json(args.output_dir / f"found-{recorded['scenario']}-{args.split}.json", report)
+    print(json.dumps({key: report[key] for key in ("scenario", "split", "have_a_mate", "mates", "settings_by_fold",
+                                                   "extracted_again", "comparisons")}, indent=2))
+    print(json.dumps({name: entry["balanced_accuracy"] for name, entry in report["systems"].items()}))
+    return 0
+
+
+def _decide_found(args: argparse.Namespace) -> int:
+    decision = decide_found([json.loads(path.read_text()) for path in args.reports])
+    decision["reports"] = {str(path): sha256_file(path) for path in args.reports}
+    _json(args.output, decision)
+    print(json.dumps(decision, indent=2))
+    return 0
+
+
+def _submitted_arguments(one: argparse.ArgumentParser) -> None:
+    """The files of the submitted system on one split, and the official passages' features."""
     one.add_argument("--train", type=Path, required=True)
     one.add_argument("--folds", type=Path, required=True, help="the folds file of ntl.pool_adapt")
     one.add_argument("--split", required=True, help="the split of the folds file to compare on")
@@ -336,14 +676,50 @@ def main(argv: list[str] | None = None) -> int:
                          help=f"the public {model}_features.csv tables the GLM stage was compared on")
     one.add_argument("--features", type=Path, required=True,
                      help="the frozen Qwen3-8B-Base features of the official passages (.npz)")
-    one.add_argument("--pairings", type=int, default=PAIRINGS)
     one.add_argument("--seed", type=int, default=2026)
     one.add_argument("--output-dir", type=Path, required=True)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    one = commands.add_parser("ceiling", help="step 1 on one split: every passage has a true mate")
+    _submitted_arguments(one)
+    one.add_argument("--pairings", type=int, default=PAIRINGS)
     one.set_defaults(run=_ceiling)
     rule = commands.add_parser("decide", help="the rule for going on, over the splits' ceilings")
     rule.add_argument("--ceilings", type=Path, nargs="+", required=True, help="ceiling-SPLIT.json of `ceiling`")
     rule.add_argument("--output", type=Path, required=True)
     rule.set_defaults(run=_decide)
+    chosen = commands.add_parser("distractors", help="step 2: the pool passages of the simulated test sets")
+    chosen.add_argument("--train", type=Path, required=True)
+    chosen.add_argument("--pool", type=Path, required=True, help="the audited Open Pool release (.parquet)")
+    chosen.add_argument("--seed", type=int, default=2026)
+    chosen.add_argument("--output", type=Path, required=True, help="a .csv; its manifest is written next to it")
+    chosen.set_defaults(run=_distractors)
+    sets = commands.add_parser("mates", help="step 2: the simulated sets of one scenario and the mates found by text")
+    sets.add_argument("--train", type=Path, required=True)
+    sets.add_argument("--distractors", type=Path, required=True, help="the .csv of `distractors`")
+    sets.add_argument("--scenario", choices=sorted(SCENARIOS), required=True)
+    sets.add_argument("--rounds", type=int, default=ROUNDS)
+    sets.add_argument("--size", type=int, default=SET_SIZE)
+    sets.add_argument("--seed", type=int, default=2026)
+    sets.add_argument("--output", type=Path, required=True, help="a .npz")
+    sets.set_defaults(run=_mates)
+    found = commands.add_parser("found", help="step 2 on one split and one scenario")
+    _submitted_arguments(found)
+    found.add_argument("--ceiling", type=Path, required=True, help="ceiling-SPLIT.json: the settings by fold")
+    found.add_argument("--distractors", type=Path, required=True, help="the .csv of `distractors`")
+    found.add_argument("--distractor-features", type=Path, nargs="+", required=True,
+                       help="the GPU notebook's feature archives of the distractors, in their order")
+    found.add_argument("--extracted-again", type=Path, required=True,
+                       help="the GPU notebook's archive of official passages extracted again")
+    found.add_argument("--mates", type=Path, required=True, help="the .npz of `mates` for the scenario")
+    found.set_defaults(run=_found)
+    build = commands.add_parser("decide-found", help="the rule for building the head into a submission")
+    build.add_argument("--reports", type=Path, nargs="+", required=True, help="found-SCENARIO-SPLIT.json of `found`")
+    build.add_argument("--output", type=Path, required=True)
+    build.set_defaults(run=_decide_found)
     args = parser.parse_args(argv)
     return args.run(args)
 

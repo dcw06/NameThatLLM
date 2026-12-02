@@ -29,7 +29,9 @@ prompts held out (+1.11 points, 95% interval +0.40 to +1.81) and from 0.6709 to 
 with subject areas held out (+0.88, interval +0.18 to +1.58). See the
 [result](#step-1-result-december-1-2026). That is a ceiling: in the test the mates must be
 found by text, and some passages have none. [Step 2](#step-2-mates-found-by-text-and-passages-without-one)
-measures that. It is designed and not run: it needs one short GPU notebook.
+measures that. It is [prepared](#step-2-prepared-december-1-2026) and not run: the
+distractors' features need one private GPU notebook of about 0.3 hours, which is built and
+not pushed.
 
 **Reference:** the 0.653 system (59223283): 0.6739 with prompts held out, 0.6709 with
 subject areas held out.
@@ -170,6 +172,28 @@ PYTHONPATH=src .venv/bin/python -m ntl.prompt_mates ceiling --train data/raw/tra
 PYTHONPATH=src .venv/bin/python -m ntl.prompt_mates decide \
   --ceilings artifacts/prompt-mates/ceiling-prompts.json artifacts/prompt-mates/ceiling-topics8.json \
   --output artifacts/prompt-mates/ceiling-decision.json
+
+# Step 2. The distractors and the simulated sets need texts only.
+PYTHONPATH=src .venv/bin/python -m ntl.prompt_mates distractors --train data/raw/train.csv \
+  --pool data/external/name-that-llm-open-pool/ntl_open_pool.parquet \
+  --output artifacts/prompt-mates/distractors.csv
+for S in A B C; do PYTHONPATH=src .venv/bin/python -m ntl.prompt_mates mates --train data/raw/train.csv \
+  --distractors artifacts/prompt-mates/distractors.csv --scenario $S \
+  --output artifacts/prompt-mates/mates-$S.npz; done
+# The distractors' features: a private GPU notebook.
+PYTHONPATH=src .venv/bin/python scripts/prepare_prompt_mate_features.py --username daichongwei06
+kaggle kernels push -p artifacts/prompt_mate_features             # private; not pushed yet
+kaggle kernels output daichongwei06/name-that-llm-prompt-mate-features -p artifacts/prompt-mates/run
+# One scenario on one split: the arguments of `ceiling` above, and
+F=artifacts/prompt-mates/run/features
+PYTHONPATH=src .venv/bin/python -m ntl.prompt_mates found ... \
+  --ceiling artifacts/prompt-mates/ceiling-prompts.json \
+  --distractors artifacts/prompt-mates/distractors.csv \
+  --distractor-features $F/qwen3-8b-base-distractors-0.npz $F/qwen3-8b-base-distractors-1.npz \
+  --extracted-again $F/qwen3-8b-base-official-again.npz \
+  --mates artifacts/prompt-mates/mates-A.npz
+PYTHONPATH=src .venv/bin/python -m ntl.prompt_mates decide-found \
+  --reports artifacts/prompt-mates/found-*.json --output artifacts/prompt-mates/found-decision.json
 ```
 
 ## Step 1 result (December 1, 2026)
@@ -233,3 +257,47 @@ decide). Prompts held out, then subject areas held out:
 - **How much of this survives in the test.** Every passage here has a true mate. Step 2
   measures found mates and single passages.
 - **How many test passages have a mate.**
+
+## Step 2: prepared (December 1, 2026)
+
+Everything that needs no GPU is done. No step-2 score exists yet.
+
+**The distractors.** 5,600 passages of the audited Open Pool release: 2,000 prompts with
+two passages by different models and 1,600 prompts with one. All 18 models are among them,
+from 82 passages (Qwen3.8 Max) to 946 (Gemini 3.8 Flash). The list is
+`artifacts/prompt-mates/distractors.csv`.
+
+**The simulated sets and the mates found in them** (10 rounds per scenario; texts only):
+
+| Scenario | Sets | Official passages with a mate in their set | True mate found | Given a wrong mate | Single passages given a mate | Mate is a distractor |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A | 90 | 99.96% | 81.4% | 1.9% | | 1.3% |
+| B | 140 | 44.5% | 80.9% | 4.3% | 21.6% | 11.7% |
+| C | 160 | 22.2% | 81.1% | 4.3% | 26.0% | 18.3% |
+
+- **Four mates in five are found in every scenario.** The other passages with a mate
+  mostly get none, and 2% to 4% get a wrong one.
+- **A quarter of the single passages are given a mate when most passages are single.** The
+  head then reads them against a passage of another prompt. Scenarios B and C measure what
+  that costs.
+- **The last column is why the GPU notebook is needed:** in scenario C, 18% of the official
+  passages are scored against a pool passage.
+
+**The GPU notebook** `daichongwei06/name-that-llm-prompt-mate-features` is built in
+`artifacts/prompt_mate_features/` (194 KB, private, Internet off) and not pushed.
+
+| Part | What it does |
+| --- | --- |
+| Inputs | The Qwen3-8B-Base snapshot, the wheels and the audited pool release, each from the notebook output the training runs used |
+| Passages | Taken from the pool by id; one hash over ids and texts must equal the selection's |
+| Extraction | `ntl.ensemble extract`, the recipe of the official features, on two halves of 2,800 passages, one per GPU. Each half is even, so every batch of two is the one a single pass forms |
+| Check | The first 16 official passages are extracted again. The comparison refuses the run if they differ from the cached features by more than 0.001 standard deviations |
+| Cost | About 0.19 s per passage on a T4 (from the official extraction): about 9 minutes on two T4s, and about 0.3 hours with setup |
+
+**Dry runs on this machine:**
+- **The notebook's own passage selection** ran against the local pool file: 5,600 passages
+  in two halves, the same ids and texts as the selection.
+- **The comparison ran end to end for scenario A with prompts held out,** with stand-ins
+  for the distractors' features (features of random official passages). It gave +0.65
+  points. That is not the result: 1.3% of the mates in that scenario are distractors, and
+  scenarios B and C lean on them far more.

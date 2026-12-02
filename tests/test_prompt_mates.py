@@ -2,6 +2,7 @@
 regularization are chosen by fold from the other folds, and at weight 0 nothing changes."""
 
 import numpy as np
+import pandas as pd
 import pytest
 from test_glm_likelihood import official_frame
 
@@ -164,3 +165,178 @@ def test_the_rule_is_applied_to_one_candidate_on_two_splits():
         pm.decide([ceiling("prompts", 0.01, 0.002, 0.02), ceiling("prompts", 0.01, 0.002, 0.02)])
     with pytest.raises(ValueError, match="differ in features_sha256"):
         pm.decide([ceiling("prompts", 0.01, 0.002, 0.02), ceiling("topics8", 0.01, 0.002, 0.02, features_sha256="g")])
+
+
+# Step 2: simulated test sets, mates found by text, passages without one.
+
+def worded(prompts=20):
+    """Official passages whose text names the prompt three times and the author once, so that
+    a passage's nearest text is one of its own prompt."""
+    official = official_frame(prompts)
+    number, author = official["prompt_id"].str[1:].astype(int), targets_of(official)
+    official["text"] = [f"topic{p}a topic{p}b topic{p}c author{a}" for p, a in zip(number, author)]
+    return official
+
+
+def pool_frame(prompts=40):
+    """Three passages by three models for each prompt, four words each like the official ones."""
+    rows = [{"id": f"pool-{prompt:03d}-{index}", "text": f"pool{prompt}a pool{prompt}b pool{prompt}c model{index}",
+             "model": LABELS[index], "prompt_canon": f"q{prompt:03d}", "max_sim_train_prompt": 0.1, "max_cos_train": 0.1}
+            for prompt in range(prompts) for index in range(3)]
+    return pd.DataFrame(rows)
+
+
+def test_the_distractors_are_pairs_of_one_prompt_by_two_models_and_then_single_passages():
+    official, pool = worded(), pool_frame()
+    pool.loc[pool["prompt_canon"] == "q000", "max_sim_train_prompt"] = 0.5      # near an official prompt
+    pool.loc[pool["prompt_canon"] == "q001", "max_cos_train"] = 0.5             # near an official passage
+    pool.loc[pool["prompt_canon"] == "q002", "text"] += " and far too many words"
+    pool.loc[pool["prompt_canon"] == "q003", "prompt_canon"] = ""               # no known prompt
+    pool.loc[pool["prompt_canon"] == "q004", "model"] = LABELS[0]               # one model: never a pair
+    pool.loc[pool["id"] == "pool-005-0", "text"] = official["text"].iloc[0]     # an official passage
+    chosen = pm.select_distractors(pool, official, pairs=10, singles=20, seed=1)
+    assert len(chosen) == 40 and chosen["id"].is_unique and pm.pair_prompts(chosen) == 10
+    first, second = chosen.iloc[0:20:2], chosen.iloc[1:20:2]
+    assert (first["prompt_canon"].to_numpy() == second["prompt_canon"].to_numpy()).all()
+    assert (first["model"].to_numpy() != second["model"].to_numpy()).all()
+    assert chosen["prompt_canon"].nunique() == 30 and "q004" not in set(first["prompt_canon"])
+    assert not set(chosen["prompt_canon"]) & {"q000", "q001", "q002", ""} and "pool-005-0" not in set(chosen["id"])
+    assert chosen.equals(pm.select_distractors(pool, official, pairs=10, singles=20, seed=1))
+    assert not chosen.equals(pm.select_distractors(pool, official, pairs=10, singles=20, seed=2))
+    with pytest.raises(ValueError, match="that many eligible prompts"):
+        pm.select_distractors(pool, official, pairs=10, singles=30, seed=1)
+    with pytest.raises(ValueError, match="pairs of one prompt followed by single"):
+        pm.pair_prompts(chosen.iloc[::-1])
+
+
+def test_a_round_puts_every_pair_and_single_passage_of_a_prompt_in_another_set():
+    prompts = np.array([f"p{index:02d}" for index in range(4) for _ in range(18)] + ["p04"] * 17)
+    sets, mates = pm.deal(prompts, 4, np.random.default_rng(0))
+    paired = np.flatnonzero(mates != pm.NO_MATE)
+    assert np.array_equal(mates[mates[paired]], paired) and (prompts[mates[paired]] == prompts[paired]).all()
+    assert np.array_equal(sets[mates[paired]], sets[paired])
+    for prompt, units in (("p00", 14), ("p04", 13)):
+        rows = prompts == prompt
+        assert (mates[rows] != pm.NO_MATE).sum() == 8 and sorted(set(sets[rows])) == list(range(units))
+        assert np.bincount(sets[rows]).max() == 2 and (np.bincount(sets[rows]) == 2).sum() == 4
+    # Nine pairs: an 18-passage prompt has no single passage, and the 17-passage prompt has one.
+    sets, mates = pm.deal(prompts, 9, np.random.default_rng(0))
+    assert (mates[:72] != pm.NO_MATE).all() and (mates[72:] == pm.NO_MATE).sum() == 1 and sets.max() == 8
+
+
+def test_two_texts_are_mates_when_each_is_the_nearest_of_the_other():
+    texts = ["red fox jumps", "red fox sleeps", "blue whale sings", "blue whale dives", "green parrot talks loudly"]
+    mates, margin = pm.found_mates(texts)
+    assert mates.tolist() == [1, 0, 3, 2, pm.NO_MATE] and (margin[:4] > pm.MARGIN).all() and margin[4] == 0
+    # Three of one kind: two of them pair up and the third is left out.
+    mates, _ = pm.found_mates(["red fox jumps high", "red fox jumps", "red fox sleeps", "blue whale sings"])
+    assert mates.tolist() == [1, 0, pm.NO_MATE, pm.NO_MATE]
+
+
+def test_the_simulated_sets_hold_each_official_passage_once_and_find_its_mate_by_text():
+    official = worded()
+    distractors = pm.select_distractors(pool_frame(60), official, pairs=30, singles=30, seed=0)
+    mates = pm.simulate(official, distractors, 9, rounds=2, size=60, seed=3)
+    true, found = mates["true"], mates["found"]
+    assert true.shape == found.shape == mates["margin"].shape == (2, len(official))
+    assert (true != pm.NO_MATE).all() and np.array_equal(found, true) and mates["margin"].all()
+    assert not np.array_equal(true[0], true[1])
+    # Two pairs and fourteen single passages per prompt: a single passage has no mate of its prompt.
+    mates = pm.simulate(official, distractors, 2, rounds=1, size=60, seed=3)
+    true, found = mates["true"][0], mates["found"][0]
+    has = true != pm.NO_MATE
+    assert has.mean() == pytest.approx(4 / 18) and np.array_equal(found[has], true[has])
+    given = np.flatnonzero(~has & (found != pm.NO_MATE))
+    prompts = official["prompt_id"].to_numpy()
+    assert all(found[row] >= len(official) or prompts[found[row]] != prompts[row] for row in given)
+    with pytest.raises(ValueError, match="too few distractors"):
+        pm.simulate(official, distractors, 9, rounds=1, size=400, seed=3)
+
+
+def test_a_fold_keeps_the_head_of_step_1_and_a_mate_can_be_a_distractor():
+    official, truth, folds, features = setting()
+    prompts = official["prompt_id"].to_numpy()
+    mates = pm.true_mates(prompts, np.random.default_rng(1))
+    step_1 = pm.heads_out_of_fold(features, truth, prompts, folds, [mates], components=20, c_grid=(0.1,))[0.1][0]
+    settings = [(0.5, 0.1)] * 5
+    heads = pm.fold_heads(features, None, truth, prompts, folds, settings, components=20)
+    assert np.allclose(pm.weighted_head(heads, mates), 0.5 * step_1)
+    # The same mates as distractors: copies of the official passages after the official ones.
+    heads = pm.fold_heads(features, features.copy(), truth, prompts, folds, settings, components=20)
+    assert np.allclose(pm.weighted_head(heads, np.where(mates == pm.NO_MATE, pm.NO_MATE, mates + len(truth))),
+                       0.5 * step_1)
+    # A fold that kept the reference in step 1 adds nothing.
+    kept = [(0.0, None)] + settings[1:]
+    scores = pm.weighted_head(pm.fold_heads(features, None, truth, prompts, folds, kept, components=20), mates)
+    assert (scores[folds == 0] == 0).all() and np.allclose(scores[folds != 0], 0.5 * step_1[folds != 0])
+    assert pm.setting_of("reference") == (0.0, None) and pm.setting_of("weight=0.25,c=0.1") == (0.25, 0.1)
+
+
+def test_found_mates_are_scored_next_to_the_true_ones_and_a_wrong_mate_costs():
+    official, truth, folds, features = setting()
+    prompts, rng = official["prompt_id"].to_numpy(), np.random.default_rng(2)
+    named = np.where(rng.random(len(truth)) < 0.5, truth, (truth + 1) % len(LABELS))
+    system = 0.3 * np.eye(len(LABELS))[named] + 0.7 * UNIFORM
+    silent = np.full((len(truth), len(LABELS)), -np.log(len(LABELS)))
+    true = np.stack([pm.true_mates(prompts, rng) for _ in range(2)])
+    extra, settings = features[::-1].copy(), [(0.5, 0.1)] * 5
+    arguments = (official, folds, system, silent, features, extra)
+    right = pm.compare_found(*arguments, {"true": true, "found": true, "margin": np.zeros_like(true, dtype=bool)},
+                             settings, components=20, samples=200, **STAGE)
+    assert right["mates"]["candidate"] == {"true_mate_found": 1.0, "given_a_wrong_mate": 0.0, "single_given_a_mate": None}
+    assert right["systems"]["candidate"] == right["systems"]["true_mates"]
+    assert right["systems"]["margin"] == right["systems"]["reference"]         # no mate is kept
+    assert right["comparisons"]["candidate_minus_reference"]["balanced_accuracy_delta"] > 0.3
+    assert right["settings_by_fold"] == ["weight=0.5,c=0.1"] * 5 and right["rounds"] == 2 and right["have_a_mate"] == 1.0
+    # Every passage given a passage of another prompt: the head no longer helps.
+    wrong = np.roll(np.arange(len(truth)), len(LABELS))
+    lost = pm.compare_found(*arguments, {"true": true, "found": np.stack([wrong] * 2), "margin": np.ones_like(true, dtype=bool)},
+                            settings, components=20, samples=200, **STAGE)
+    assert lost["mates"]["candidate"]["given_a_wrong_mate"] == 1.0
+    assert lost["systems"]["true_mates"] == right["systems"]["true_mates"]
+    assert lost["systems"]["candidate"]["balanced_accuracy"] < right["systems"]["candidate"]["balanced_accuracy"] - 0.2
+    assert lost["systems"]["margin"] == lost["systems"]["candidate"]
+
+
+def found(scenario, split, delta, low=None, **changes):
+    low = delta - 0.004 if low is None else low
+    return {"kind": "found", "scenario": scenario, "split": split, "pair_recipe_sha256": "p", "features_sha256": "f",
+            "distractor_ids_sha256": "d", "rounds": 10,
+            "systems": {"reference": {"balanced_accuracy": 0.67}, "candidate": {"balanced_accuracy": 0.67 + delta}},
+            "comparisons": {"candidate_minus_reference": {"balanced_accuracy_delta": delta,
+                                                          "delta_95_interval": [low, delta + 0.004]}}, **changes}
+
+
+def reports(a, b=(0.002, 0.001), c=(0.0, 0.0)):
+    return [found(scenario, split, delta) for scenario, deltas in (("A", a), ("B", b), ("C", c))
+            for split, delta in zip(("prompts", "topics8"), deltas)]
+
+
+@pytest.mark.parametrize("a, b, c, met", [
+    ((0.008, 0.003), (0.002, 0.001), (0.0, 0.0), True),
+    ((0.008, 0.003), (-0.002, 0.001), (-0.001, -0.002), True),    # down by the tolerance at most
+    ((0.008, 0.003), (0.002, 0.001), (-0.0021, 0.001), False),    # most passages single costs too much
+    ((0.008, -0.001), (0.002, 0.001), (0.0, 0.0), False),         # below the reference with a mate for all
+    ((0.004, 0.003), (0.002, 0.001), (0.0, 0.0), False),          # half a point on neither split
+    ((0.006, 0.003), (0.002, 0.001), (0.0, 0.0), True),
+])
+def test_the_head_is_built_when_it_gains_with_mates_and_costs_little_without(a, b, c, met):
+    decision = pm.decide_found(reports(a, b, c))
+    assert decision["met"] is met and set(decision["by_scenario"]) == set(pm.SCENARIOS)
+    assert decision["met"] == (decision["gain_when_every_passage_has_a_mate"]
+                               and decision["within_tolerance_when_most_are_single"])
+
+
+def test_the_building_rule_needs_every_scenario_on_every_split_of_one_candidate():
+    complete = reports((0.008, 0.003))
+    assert pm.decide_found(complete)["met"]
+    with pytest.raises(ValueError, match="every scenario"):
+        pm.decide_found(complete[:-1])
+    with pytest.raises(ValueError, match="every scenario"):
+        pm.decide_found([report for report in complete if report["split"] == "prompts"])
+    with pytest.raises(ValueError, match="every scenario"):
+        pm.decide_found(complete + [complete[0]])
+    unclear = [found("A", "prompts", 0.008, low=0.0), found("A", "topics8", 0.003)] + complete[2:]
+    assert not pm.decide_found(unclear)["met"]                     # the interval must lie above zero
+    with pytest.raises(ValueError, match="differ in distractor_ids_sha256"):
+        pm.decide_found(complete[:-1] + [found("C", "topics8", 0.0, distractor_ids_sha256="e")])
