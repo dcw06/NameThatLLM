@@ -135,6 +135,8 @@ def found_mates(texts: list[str]) -> tuple[np.ndarray, np.ndarray]:
     """A mate for each text from the texts alone: its nearest neighbour by TF-IDF cosine
     similarity (words and word pairs, fit on these texts) when each is the other's nearest,
     else `NO_MATE`. Also returns how much nearer the nearest neighbour is than the second."""
+    if len(texts) < 2:
+        return np.full(len(texts), NO_MATE), np.zeros(len(texts))
     matrix = TfidfVectorizer(ngram_range=(1, 2), sublinear_tf=True).fit_transform(texts)
     nearest, gap = np.empty(len(texts), dtype=int), np.empty(len(texts))
     for start in range(0, len(texts), NEIGHBOUR_ROWS):

@@ -50,5 +50,18 @@ def test_the_features_give_the_members_own_scores_and_are_saved_in_the_passages_
     assert (again.argmax(axis=1) == archive["probabilities"].argmax(axis=1)).mean() > 0.95
     with pytest.raises(ValueError, match="already exists"):
         mate_features.extract(frame, tiny["model"], directory, record, tmp_path / "member.npz", "cpu")
+    # Several files are read one after the other, and an id may recur in another file: a test
+    # passage is told from an official one by its place.
+    frame.iloc[:3].to_csv(tmp_path / "few.csv", index=False)
+    assert mate_features.main(["--input", str(tmp_path / "passages.csv"), str(tmp_path / "few.csv"),
+                               "--model-path", str(tiny["model"]), "--checkpoint", str(directory),
+                               "--record", str(tmp_path / "record.json"), "--output", str(tmp_path / "both.npz"),
+                               "--device", "cpu"]) == 0
+    both = np.load(tmp_path / "both.npz", allow_pickle=False)
+    assert both["ids"].tolist() == frame["id"].tolist() + frame["id"].tolist()[:3]
+    assert np.abs(both["probabilities"][-3:] - archive["probabilities"][:3]).max() < 1e-4
+    pd.concat([frame, frame]).to_csv(tmp_path / "twice.csv", index=False)
     with pytest.raises(ValueError, match="distinct ids"):
-        mate_features.extract(pd.concat([frame, frame]), tiny["model"], directory, record, tmp_path / "twice.npz", "cpu")
+        mate_features.main(["--input", str(tmp_path / "twice.csv"), "--model-path", str(tiny["model"]),
+                            "--checkpoint", str(directory), "--record", str(tmp_path / "record.json"),
+                            "--output", str(tmp_path / "twice.npz"), "--device", "cpu"])

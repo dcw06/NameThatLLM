@@ -53,6 +53,10 @@ def test_a_kept_mate_is_clearly_the_nearest_text_and_not_a_copy():
     assert kept[:2].tolist() == [1, 0]                                   # a mate
     assert (kept[2:5] == mate_head.NO_MATE).all()                        # a copy of itself, and a text alone
     assert (kept[5:] == mate_head.NO_MATE).all() and gap[5:].max() < mate_head.MARGIN   # three equally near
+    # One text, or none, has no mate.
+    assert mate_head.found_mates(["red fox jumps"])[0].tolist() == [mate_head.NO_MATE]
+    assert mate_head.kept_mates(["red fox jumps"]).tolist() == [mate_head.NO_MATE] and len(mate_head.kept_mates([])) == 0
+    assert mate_head.kept_mates(["red fox jumps", "red fox sleeps", "blue whale sings"]).tolist() == [1, 0, mate_head.NO_MATE]
     # Texts are taken a few at a time: the same mates.
     whole = mate_head.found_mates(texts)
     try:

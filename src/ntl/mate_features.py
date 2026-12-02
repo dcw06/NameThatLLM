@@ -56,8 +56,6 @@ def extract(frame: pd.DataFrame, model_path: str | Path, checkpoint_dir: str | P
     output = Path(output)
     if output.exists():
         raise ValueError("Feature output already exists; preserve it or choose another output path")
-    if frame["id"].duplicated().any():
-        raise ValueError("The passages need distinct ids")
     started = time.perf_counter()
     trainer = load_checkpoint(model_path, checkpoint_dir, saved, device)
     loaded = time.perf_counter()
@@ -86,8 +84,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output", type=Path, required=True, help="a .npz")
     parser.add_argument("--device", default="cuda:0")
     args = parser.parse_args(argv)
-    frame = pd.concat([pd.read_csv(path, dtype=str, keep_default_na=False)[["id", "text"]] for path in args.input],
-                      ignore_index=True)
+    frames = [pd.read_csv(path, dtype=str, keep_default_na=False)[["id", "text"]] for path in args.input]
+    if any(frame["id"].duplicated().any() for frame in frames):
+        raise ValueError("The passages of a file need distinct ids")
+    # A test id may equal an official one: the rows are told apart by their place, not their id.
+    frame = pd.concat(frames, ignore_index=True)
     metadata = extract(frame, args.model_path, args.checkpoint, json.loads(args.record.read_text()), args.output,
                        args.device)
     print(json.dumps(metadata, indent=2))
