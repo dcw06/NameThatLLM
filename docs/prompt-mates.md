@@ -479,3 +479,57 @@ features, which it computes today and does not save.
 - **Whether a head on the adapters' features gives more.** The public head that gained
   more reads trained adapters; this one reads frozen features and names 38% of the
   passages alone.
+
+## Step 4: a head on the adapters' features
+
+Fixed on December 2, 2026, on the owner's request to test a stronger head and then build,
+and before any step-4 run.
+
+**Question.** Does the head gain more when it reads the two pool-pretrained members'
+features instead of the frozen ones, and by enough to be the head that is built?
+
+**Why.** The frozen-feature head names 38% of the passages alone. The public head that
+gained more reads the features of trained adapters.
+
+**Features.** For each passage, the vector that each member's own classification layer
+reads: the masked token means at eight depths, each after the member's trained layer
+norm, 32,768 values per member. The two members are concatenated (65,536 values).
+
+| Member | Checkpoint | Why this one |
+| --- | --- | --- |
+| Qwen3-8B-Base | `checkpoint-006380`, the end of its stage 1 | It never trained on an official passage |
+| Mistral-7B-v0.3 | `checkpoint-006819`, the end of its stage 1 | The same |
+
+- **Stage 2 is not used.** Its adapters were trained on the official passages, so their
+  features for those passages are not what a test passage gets. Stage-1 features are of
+  the same kind for official and test passages.
+- **The same pass can run in a scored notebook** on the official and the test passages:
+  about 30 more minutes for both members.
+
+**Everything else is the head of steps 1 to 3:** 256 directions, differences inside a
+prompt, the same grids, and mates kept at a margin of 0.02.
+
+**Two computations, in this order:**
+
+1. **Settings.** As in step 1: a true mate for every passage, 20 pairings (seed 2026),
+   each fold taking its weight and `C` from the other folds.
+2. **Found mates.** As in step 3, on sets drawn again with seed 2028. Each fold keeps the
+   setting of the first computation. The frozen-feature head is scored on the same sets,
+   at its own settings of step 1.
+
+**Rule for which head is built, fixed now:**
+
+- **The adapters' head is built if** it meets the rule of step 2 on the new sets, and in
+  scenario A it is above the frozen-feature head on both splits, by 0.2 points or more on
+  at least one.
+- **Otherwise the frozen-feature head of step 3 is built.** It needs no extra pass in the
+  scored run.
+
+**The GPU notebook** scores the 2,699 official passages and the 5,600 distractors with
+both checkpoints, one member per GPU: about 25 minutes at the speeds of the submission
+notebook's run. **Its check:** each checkpoint's probabilities for the official passages
+must give the top label that its own training run recorded on at least 97% of them, the
+limit of the submission notebook.
+
+**Also reported, deciding nothing:** each head alone, the candidate with the true mates of
+the same sets, and the candidate at every setting on all rows.
