@@ -47,14 +47,15 @@ passages:
 | Characters | 2- to 4-grams inside word boundaries, case kept |
 | Words | Words and punctuation marks, alone and in pairs, case kept |
 | Shapes | Character 1- to 4-grams of the passage with every capitalised word written `X`, every lower-case run `x` and every number `9` |
-| Function words | 1- to 3-grams of the passage with every word that is not a function word written `_` |
+| Function words | 1- to 3-grams of the passage with every word that is not a function word written `_`; punctuation marks stay |
 
 **Model.** One-vs-rest logistic regression by stochastic gradient descent on the four
 views side by side.
 
 | Part | Value | Why |
 | --- | --- | --- |
-| Solver | `SGDClassifier`, log loss, L2 penalty, at most 30 epochs, seed 2026 | The public recipe's SVM solver copies the matrix and needs about 9 GB here |
+| Solver | `SGDClassifier`, log loss, L2 penalty, exactly 30 passes, seed 2026 | The public recipe's SVM solver copies the matrix and needs about 9 GB here |
+| Stopping rule | None | scikit-learn's reads the loss of every passage, also of one with weight zero, so a held-out passage's label could decide when a fit stops. A test showed that it does |
 | Weights | Pool passages: every label the same total, mean 0.5. Official passages: 1.0 | The public recipe's, without its per-passage match weights, which the adapters did not use either |
 | `alpha` | 0.0001 or 0.00001, chosen by fold | No public value exists for this solver |
 
@@ -101,6 +102,26 @@ PYTHONPATH=src .venv/bin/python -m ntl.ngram_member prepare --train data/raw/tra
   --pool data/external/name-that-llm-open-pool/ntl_open_pool.parquet \
   --selection artifacts/pool-pretrain/selection.json --excluded-ids artifacts/pool-pretrain/excluded_ids.json \
   --output-dir $N
-PYTHONPATH=src .venv/bin/python -m ntl.ngram_member fit --dir $N --folds artifacts/pool-adapt/folds.csv
-# Then `compare` on each split with the arguments of `ntl.prompt_mates ceiling`, and `decide`.
+PYTHONPATH=src .venv/bin/python -m ntl.ngram_member fit --train data/raw/train.csv --dir $N \
+  --folds artifacts/pool-adapt/folds.csv
+# One split: the arguments of `ntl.prompt_mates ceiling` with --member-features and
+# --member-recorded (docs/prompt-mates.md), and
+M=artifacts/prompt-mates
+PYTHONPATH=src .venv/bin/python -m ntl.ngram_member compare ... --dir $N \
+  --head-recipe $M/head-recipe.json --distractors $M/distractors.csv \
+  --mates $M/members/mates-A.npz $M/members/mates-C.npz --output-dir $N
+PYTHONPATH=src .venv/bin/python -m ntl.ngram_member decide \
+  --comparisons $N/comparison-prompts.json $N/comparison-topics8.json --output $N/decision.json
 ```
+
+## Prepared (December 5, 2026)
+
+No model is fit in this step, and no score exists yet.
+
+| Part | Result |
+| --- | --- |
+| Pool passages after the cap | 166,952 |
+| Features | 1,256,066: 138,062 character n-grams, 997,435 words and word pairs, 14,592 shapes, 105,977 function-word n-grams |
+| Stored values | 257 million: 1,517 per passage |
+| Time and memory | 2 minutes; the saved matrix is 3.1 GB |
+| One pass of the solver over all passages, six threads | 2.6 seconds, so a fit takes about 80 seconds |
