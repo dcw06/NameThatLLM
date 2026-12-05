@@ -23,8 +23,9 @@ passages' features?
 - **It costs no training on a GPU.** The head reads the frozen Qwen3-8B-Base features that
   the submission already computes for every official and test passage.
 
-**Status.** The head is built into a submission notebook. Its private run passed every
-check on December 4, 2026; it has not been submitted.
+**Status.** Submitted on December 5, 2026 (59373234): **0.662** on the public
+leaderboard, against 0.653 before. A gain of 0.9 points is within what one public score
+varies by; see the [submission result](#submission-result-59373234-december-5-2026-utc).
 - **Which head:** the one that reads the two pool-pretrained members' features, with a
   mate kept only when it is clearly the nearest text. [Step 4](#step-4-result-december-2-2026)
   chose it over the head on frozen features.
@@ -719,13 +720,49 @@ at commit `29467e7`.
 - **How the head behaves on the hidden test.** The rehearsal exercises it on 112 passages
   with mates among copies of official passages; the scored rerun leaves no log.
 
-**To submit version 2** (the owner's step):
+### Submission result (59373234, December 5, 2026 UTC)
+
+Version 2 was submitted once, by the owner, at 03:16 UTC:
 
 ```sh
 .venv/bin/kaggle competitions submit name-that-llm \
   -k daichongwei06/name-that-llm-mates-submission -v 2 -f submission.parquet \
   -m "0.653 system with a head on pairs of test passages of one prompt (members' stage-1 features, weight 1/4, mates kept at a margin of 0.02)"
 ```
+
+| System | Prompts held out | Subject areas held out | Public leaderboard |
+| --- | ---: | ---: | ---: |
+| The 0.653 system (59223283) | 0.6739 | 0.6709 | 0.653 |
+| With the head, if every test passage has a mate (scenario A) | 0.6852 | 0.6806 | |
+| With the head, if 22% do (scenario C) | 0.6743 | 0.6729 | |
+| With the head, submitted (59373234) | | | **0.662** |
+| Change, in points | +0.04 to +1.13 | +0.20 to +0.98 | **+0.9** |
+
+- **The public gain is inside the offline range, near its upper end.** That is what a test
+  in which most passages have a mate would give. One score does not show it: with few
+  mates and a favourable draw the same score is possible.
+- **One public score does not establish the gain.** A public study of this leaderboard
+  found that identical code varies by up to 1.2 points between submissions, and the gain
+  is 0.9. The evidence that the head helps is the offline comparison of scenario A (both
+  intervals above zero), together with a public score that moved the same way.
+- **The scored rerun completed,** so every stage ran on the hidden test without an error.
+  It finished within 4.7 hours of the submission; the estimate was 4.9.
+- **The public score is 2.3 and 1.9 points below scenario A's offline estimates.** For the
+  0.653 system the gaps were 2.1 and 1.8.
+- **Cost:** about 4.5 GPU hours of Kaggle quota: 0.3 for the distractors' frozen features,
+  0.45 for the members' features and 3.75 for the notebook's private run.
+
+**Position.** On the public leaderboard downloaded on December 5, 2026 (07:56 UTC), 0.662
+would be 3,601st of 8,151 teams and 0.653 would be 3,825th. The median team is at 0.639
+and the top score is 0.825. The team's own entry stands at 0.728, from the public notebook
+it ran unchanged on December 1 (59186903).
+
+**Not established:**
+- **How many test passages have a mate.** The scored rerun leaves no log, and the score
+  cannot separate a large share of mates from noise.
+- **Whether the gain holds on the private leaderboard.** Public notes report that the mix
+  of models differs between the public and the private part. This project has not read
+  the host's statement directly.
 
 ### Commands
 
