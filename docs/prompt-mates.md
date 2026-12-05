@@ -23,16 +23,17 @@ passages' features?
 - **It costs no training on a GPU.** The head reads the frozen Qwen3-8B-Base features that
   the submission already computes for every official and test passage.
 
-**Status.** The head is built into a submission notebook, which has not run yet.
+**Status.** The head is built into a submission notebook. Its private run passed every
+check on December 4, 2026; it has not been submitted.
 - **Which head:** the one that reads the two pool-pretrained members' features, with a
   mate kept only when it is clearly the nearest text. [Step 4](#step-4-result-december-2-2026)
   chose it over the head on frozen features.
 - **What it adds offline, by how many test passages have a mate** (prompts held out, then
   subject areas held out): +1.13 and +0.98 points when all do, +0.26 and +0.35 when 44% do,
   +0.04 and +0.20 when 22% do. How many do in the test is not known.
-- **The notebook** `daichongwei06/name-that-llm-mates-submission` is in
-  `artifacts/mates_submission/`. Its private run (about 3.4 GPU hours) is the next step; see
-  [the notebook](#submission-notebook).
+- **The notebook** `daichongwei06/name-that-llm-mates-submission` (version 2) ran 3.75
+  hours. See its [private run](#private-run-december-4-2026-utc). A scored rerun is
+  estimated at 4.9 of the 9 hours.
 - **Earlier steps:** with a true mate for every passage the frozen-feature head adds +1.11
   and +0.88 points ([step 1](#step-1-result-december-1-2026)). With every mate that text
   finds, it loses 0.30 and 0.60 points when few passages have one, and its rule is not met
@@ -651,18 +652,80 @@ closing note.
 | Private (visible) run: rehearsal and three test rows | about 46 minutes | about 3.4 GPU hours |
 | Scored rerun on about 4,000 passages | about 32 minutes | about 4.5 of the 9 hours |
 
-**Not launched.** On December 2, 2026 the push of the private run from this session was
-refused by the session's permission check. The owner launches it:
+**The private run is launched by the owner.** On December 2, 2026 the push from this
+session was refused by the session's permission check.
 
 ```sh
-kaggle kernels push -p artifacts/mates_submission          # private; about 3.4 GPU hours
+kaggle kernels push -p artifacts/mates_submission          # private
 kaggle kernels output daichongwei06/name-that-llm-mates-submission -p artifacts/mates_submission/run
 ```
 
-**To read in its output before a submission:** `head-rehearsal.json` (both checks passed),
-`glm-stage/rehearsal/stage.json` (`head` counts, and the GLM guards as in the earlier run),
-`fitted.json`, `reproduction.json`, `second-fitted.json`, `second-reproduction.json`, and
-`submission.parquet` with the test's ids in order.
+### Private run (December 4, 2026 UTC)
+
+**Version 1** (pushed December 2, 04:46 UTC) was cancelled 57 seconds in, during the
+dependency install. No step of the pipeline ran.
+
+**Version 2** (pushed December 4, 23:17 UTC) ran 13,492 seconds (3.75 hours) on a T4 with
+Internet off. Its output is in `artifacts/mates_submission/run/`. All seven embedded
+recipes equal the frozen files, and the 26 modules the notebook unpacked equal the source
+at commit `29467e7`.
+
+| Check | Result |
+| --- | --- |
+| The head knows the official passages it was fit on | Balanced accuracy **0.6805**, limit 0.597. At the freeze, from the features notebook's archives: 0.6802 |
+| Rehearsal: a found mate is of the passage's own prompt | **112 of 112**, limit 90% |
+| The first member's fit knows the official passages | 0.8562, limit 0.7220: the value of the 0.653 notebook's run |
+| The scoring path reproduces the first member's stage-1 scores | Same top label on 99.875% |
+| The second member's fit knows the official passages | 0.9458, limit 0.7124 |
+| The scoring path reproduces the second member's stage-1 scores | Same top label on 100% |
+| GLM guard: the member's top label agrees with the recorded one | 91.0%, limit 70%. In the 0.653 notebook's run: 91.5% |
+| GLM guard: mean difference in the member's probabilities | 0.0068, limit 0.02. Before: 0.0070 |
+| `submission.parquet` | 3 rows, the test's ids in order, valid labels |
+
+- **In the rehearsal the head gave 112 of the 4,000 passages a mate and changed 10
+  labels.** Copies of one text are no mates, so the rehearsal has few. The GLM stage then
+  changed 42 labels; it changed 44 in the 0.653 notebook's run.
+- **On the three visible test passages** one got a mate and no label changed.
+- **The four checks of the two members give the numbers of the 0.653 notebook's run.**
+- **The rehearsal is not an estimate of the score.** Every part of the system was fitted
+  on the passages it scores.
+
+**Time.** The run took 3.75 hours; the estimate was 3.4.
+
+| Part | Seconds | In the 0.653 notebook's run |
+| --- | ---: | ---: |
+| Members' features, official passages and 4,000 rehearsal rows (two loads included) | 2,073 | |
+| Members' features, official passages and the 3 test rows | 873 | |
+| The head: fit, mates and scores | about 30 | |
+| GLM stage on 400 rehearsal passages | 3,866 | 3,684 |
+| GLM stage on the 3 test rows (2 scored): nearly all of it loading | 2,106 | 1,689 |
+
+| Part of a scored rerun on about 4,000 passages | Seconds |
+| --- | ---: |
+| Setup and fitting the incumbent | about 890 |
+| Incumbent, both members and the mix on the test | about 2,180 |
+| The head, with both members' features | about 2,100 |
+| GLM stage on 2,000 passages, at this run's loading time | about 12,300 |
+| **Total** | **about 17,500 (4.9 of the 9 hours)** |
+
+- **The GLM models loaded more slowly than in the earlier run** (2,106 seconds against
+  1,689 for the two test passages). The stage plans its passages to a deadline 8 hours
+  after the start, so a slow load costs passages, not the run.
+
+**Not established:**
+- **That the gain carries to the leaderboard.** Offline it is +1.13 and +0.98 points if
+  every test passage has a mate, and close to nothing if few do. A public score varies by
+  up to 1.2 points between identical submissions.
+- **How the head behaves on the hidden test.** The rehearsal exercises it on 112 passages
+  with mates among copies of official passages; the scored rerun leaves no log.
+
+**To submit version 2** (the owner's step):
+
+```sh
+.venv/bin/kaggle competitions submit name-that-llm \
+  -k daichongwei06/name-that-llm-mates-submission -v 2 -f submission.parquet \
+  -m "0.653 system with a head on pairs of test passages of one prompt (members' stage-1 features, weight 1/4, mates kept at a margin of 0.02)"
+```
 
 ### Commands
 
